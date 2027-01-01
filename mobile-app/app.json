@@ -1,0 +1,48 @@
+{
+  "expo": {
+    "name": "Lab Inventory",
+    "slug": "lab-inventory-mobile",
+    "version": "2.2.0",
+    "orientation": "portrait",
+    "icon": "./assets/package_icon.png",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#000000",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Lab Inventory uses the camera to scan component barcodes, DataMatrix/QR labels, and analyze part numbers for Stock IN and Stock OUT.",
+        "NSPhotoLibraryUsageDescription": "Lab Inventory accesses your photo library so you can analyze component reel and bag labels from saved photos."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#000000",
+        "foregroundImage": "./assets/package_icon.png"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Lab Inventory to access your camera to scan component labels and barcodes."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Lab Inventory to select component label photos for analysis."
+        }
+      ],
+      "expo-sqlite",
+      "expo-sharing"
+    ],
+    "web": {
+      "favicon": "./assets/package_icon.png"
+    }
+  }
+}

@@ -1,17 +1,33 @@
 # Dependencies
 node_modules/
+**/node_modules/
 
 # Production builds and packaged binaries
 release/
+**/release/
 dist/
+**/dist/
+mobile-app/.expo/
+mobile-app/.expo-shared/
+mobile-app/.expo-verify/
+mobile-app/android/
+mobile-app/ios/
 
 # Local runtime data, databases, and credentials
+*.db
+*.sqlite
+*.sqlite3
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+desktop-app/data/*.db
+desktop-app/data/*.sqlite
+desktop-app/data/*.sqlite3
 data/mysql_config.json
+desktop-app/data/mysql_config.json
 mysql_config.json
 data/app_settings.json
+desktop-app/data/app_settings.json
 app_settings.json
 
 # Logs
@@ -24,6 +40,8 @@ yarn-error.log*
 # Environment variables
 .env
 .env.local
+**/.env
+**/.env.*
 
 # Operating system files
 .DS_Store

@@ -117,6 +117,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * Retrieves current MySQL connectivity and sync status.
    */
   getMySQLStatus: () => ipcRenderer.invoke('mysql:get-status'),
+  getBridgeInfo: () => ipcRenderer.invoke('bridge:get-info'),
 
   /**
    * Loads saved MySQL connection config.

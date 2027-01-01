@@ -8,6 +8,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
+    "sync-server": "node src/backend/standaloneSyncServer.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win portable nsis"
   },

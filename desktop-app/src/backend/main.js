@@ -9,6 +9,7 @@
 const { app, BrowserWindow, dialog } = require('electron');
 const path = require('path');
 const { registerIpcHandlers } = require('./ipcHandlers');
+const syncBridgeServer = require('./syncBridgeServer');
 
 /**
  * Resolves an asset path from the bundled assets directory.
@@ -118,6 +119,7 @@ app.on('second-instance', () => {
 });
 
 app.whenReady().then(() => {
+  syncBridgeServer.startSyncBridge().catch(() => {});
   createWindow();
 
   app.on('activate', () => {
@@ -125,6 +127,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('will-quit', () => {
+  syncBridgeServer.stopSyncBridge().catch(() => {});
 });
 
 app.on('window-all-closed', () => {

@@ -23,7 +23,7 @@ function getConfigPath() {
   } else if (app && typeof app.getAppPath === 'function') {
     baseDir = app.getAppPath();
   } else {
-    baseDir = process.cwd();
+    baseDir = path.resolve(__dirname, '../..');
   }
 
   const dataDir = path.join(baseDir, 'data');

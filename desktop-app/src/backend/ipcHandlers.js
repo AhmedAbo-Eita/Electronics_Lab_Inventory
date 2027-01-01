@@ -17,6 +17,7 @@ const authService = require('./authService');
 const auditLogger = require('./auditLogger');
 const appSettings = require('./appSettings');
 const updaterService = require('./updaterService');
+const syncBridgeServer = require('./syncBridgeServer');
 
 /**
  * Registers all application IPC handlers.
@@ -452,8 +453,13 @@ function registerIpcHandlers({ getMainWindow, setDirtyState, getDirtyState, setF
     return {
       ...status,
       online: test.online,
-      message: test.message
+      message: test.message,
+      bridge: syncBridgeServer.getBridgeInfo()
     };
+  });
+
+  ipcMain.handle('bridge:get-info', () => {
+    return syncBridgeServer.getBridgeInfo();
   });
 
   /**

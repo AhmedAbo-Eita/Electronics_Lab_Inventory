@@ -57,7 +57,7 @@ function getDatabasePaths() {
   } else if (app && typeof app.getAppPath === 'function') {
     baseDir = app.getAppPath();
   } else {
-    baseDir = process.cwd();
+    baseDir = path.resolve(__dirname, '../..');
   }
 
   let dataDirPath = path.join(baseDir, 'data');

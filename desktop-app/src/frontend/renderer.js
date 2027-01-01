@@ -2715,6 +2715,12 @@ async function refreshDatabaseStatus() {
     const status = await window.electronAPI.getMySQLStatus();
 
     if (modalLastSync) modalLastSync.textContent = `Last sync: ${status.lastSyncTime || 'Never'}`;
+    const bridgeEl = document.getElementById('modalBridgeUrlText');
+    if (bridgeEl && status.bridge) {
+      bridgeEl.textContent = status.bridge.running
+        ? (status.bridge.urls && status.bridge.urls.length > 0 ? status.bridge.urls.join('  |  ') : status.bridge.primaryUrl)
+        : `Unavailable (${status.bridge.error || 'stopped'})`;
+    }
 
     if (!status.enabled) {
       if (dot) dot.className = 'db-status-dot dot-offline';
