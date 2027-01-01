@@ -1,6 +1,6 @@
 import { ScannedComponentResult } from '../types/models';
 import { detectSupplierFromPn } from '../utils/componentHelpers';
-import { normalizeBridgeUrl } from './syncService';
+import { getBridgeAuthHeaders, normalizeBridgeUrl } from './syncService';
 
 const KNOWN_FOOTPRINTS = [
   'LQFP-48', 'LQFP-64', 'LQFP-100', 'TQFP-32', 'TSSOP-8', 'TSSOP-16', 'TSSOP-20',
@@ -303,13 +303,14 @@ export async function analyzeComponentImageWithGemini(params: {
     'Extract the exact Manufacturer Part Number (mpn), quantity (default 1 if not visible), componentType (one of IC, MOSFET, Transistor, Connector, Resistor, Capacitor, Inductor, Diode, Other), electrical value/rating, footprint/package, supplier, supplierPartNo, and customerCode.',
   ].join(' ');
 
-  // If no client-side API key, try Sync Bridge proxy if configured
+  // If no client-side API key, try authenticated Sync Bridge proxy if configured
   if (!cleanKey && params.bridgeUrl) {
     try {
       const url = `${normalizeBridgeUrl(params.bridgeUrl)}/api/ai/analyze-label`;
+      const headers = await getBridgeAuthHeaders();
       const resp = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ imageBase64: params.base64Image, mimeType }),
       });
       const json = await resp.json();

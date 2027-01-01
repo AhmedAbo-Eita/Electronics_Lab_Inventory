@@ -301,7 +301,18 @@ export const PartDetailSheet: React.FC<PartDetailSheetProps> = ({
 
             {component.datasheetUrl?.trim().length > 0 && (
               <TouchableOpacity
-                onPress={() => Linking.openURL(component.datasheetUrl.trim()).catch(() => {})}
+                onPress={() => {
+                  // Security: only open validated http(s) URLs; block intent://, file://, tel:, sms:, etc.
+                  const raw = component.datasheetUrl.trim();
+                  try {
+                    const parsed = new URL(raw);
+                    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+                      Linking.openURL(parsed.toString()).catch(() => {});
+                    }
+                  } catch {
+                    // Invalid URL format — ignore safely
+                  }
+                }}
                 style={[styles.outlineActionBtn, { backgroundColor: palette.bgContainerHigh, borderColor: palette.borderMedium }]}
               >
                 <ExternalLinkIcon size={14} color={palette.textPrimary} />

@@ -20,9 +20,10 @@ Mobile companion to the Electronics Lab Inventory Electron Desktop Application, 
    - **Engine 2 — Gemini AI Vision Photo Scan**: Capture a photo of any reel sticker, anti-static bag, or IC marking (or pick from Gallery) to extract MPN, Qty, Type, Value, Footprint, and Supplier via the Gemini Interactions API (`gemini-3.5-flash-lite`), then review live stock projections (`Current → After`) before confirming Stock IN or Stock OUT.
 4. **Shared Database & Offline-First SQLite**:
    - Local `expo-sqlite` database (`lab_inventory.db`) with identical tables (`lab_inventory`, `lab_users`, `inventory_audit_log`, `saved_boms`, `saved_bom_items`) and `scrypt` password hashing compatible with the Desktop App.
-   - Identical MySQL configuration tab (**Host, Port, Database, Username, Password, Test Connection, Sync Merge, Upload Local → Cloud, Download Cloud → Local**) connecting through either:
-     - The **Desktop App's embedded Sync Bridge** (`http://<PC-LAN-IP>:47820`), or
-     - The **standalone Sync Bridge** in `mobile-app/sync-bridge/` (run locally or deploy to Railway).
+   - Identical MySQL configuration tab (**Bridge URL, Pairing Token, Test Connection, Sync Merge, Upload Local → Cloud, Download Cloud → Local**) connecting through either:
+     - The **Desktop App's embedded Sync Bridge** (`http://<PC-LAN-IP>:47820`, opt-in in Desktop **Settings → Database** with a Bearer pairing token), or
+     - The **standalone Sync Bridge** in `mobile-app/sync-bridge/` (run locally or deploy to Railway with HTTPS + `SYNC_BRIDGE_TOKEN`).
+   - Sensitive secrets (`bridgeToken`, `geminiApiKey`, MySQL password) are stored in Android Keystore / iOS Keychain via `expo-secure-store`. See [SECURITY.md](SECURITY.md) for full details.
 
 ---
 
@@ -38,5 +39,22 @@ npx expo start
 ```bash
 cd mobile-app/sync-bridge
 npm install
+# Recommended production environment variables:
+# SYNC_BRIDGE_TOKEN=<long-random-secret>
+# MYSQL_HOST=<db-host>
+# MYSQL_PORT=3306
+# MYSQL_USER=<db-user>
+# MYSQL_PASSWORD=<db-password>
+# MYSQL_DATABASE=lab_inventory_db
+# MYSQL_SSL=true
+# SYNC_BRIDGE_CORS_ORIGIN=<optional-single-trusted-origin>
 npm start
 ```
+Copy the `SYNC_BRIDGE_TOKEN` (or the token shown in Desktop **Settings → Database**) into the Mobile App's **Settings → Database → Bridge Pairing Token** field.
+
+### Production Android Release Signing
+Set these environment variables (or add to `~/.gradle/gradle.properties` — never commit keystores to git):
+- `MYAPP_UPLOAD_STORE_FILE`
+- `MYAPP_UPLOAD_STORE_PASSWORD`
+- `MYAPP_UPLOAD_KEY_ALIAS`
+- `MYAPP_UPLOAD_KEY_PASSWORD`

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Lab Inventory",
     "slug": "lab-inventory-mobile",
-    "version": "2.2.0",
+    "version": "2.2.1",
     "orientation": "portrait",
     "icon": "./assets/package_icon.png",
     "userInterfaceStyle": "automatic",
@@ -15,10 +15,13 @@
       }
     },
     "android": {
+      "package": "com.labinventory.mobile",
       "adaptiveIcon": {
-        "backgroundColor": "#000000",
-        "foregroundImage": "./assets/package_icon.png"
+        "backgroundColor": "#2C98E8",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
+      "allowBackup": false,
       "permissions": [
         "android.permission.CAMERA",
         "android.permission.READ_MEDIA_IMAGES"
@@ -39,7 +42,8 @@
         }
       ],
       "expo-sqlite",
-      "expo-sharing"
+      "expo-sharing",
+      "expo-secure-store"
     ],
     "web": {
       "favicon": "./assets/package_icon.png"

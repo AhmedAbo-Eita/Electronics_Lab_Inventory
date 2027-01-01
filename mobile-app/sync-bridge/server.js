@@ -1,65 +1,221 @@
 /**
  * ============================================================================
- * Lab Inventory Standalone MySQL Sync Bridge (Zero-Electron)
+ * Lab Inventory Standalone MySQL Sync Bridge (Zero-Electron, Hardened)
  * ============================================================================
  * Deploy to Railway or run locally (`npm install && npm start`) to connect
  * the React Native Mobile App with your remote MySQL database.
  *
- * Environment variables (optional):
- *   PORT           - HTTP listen port (default: 47820)
- *   MYSQL_HOST     - Default MySQL host if mobile doesn't pass custom config
- *   MYSQL_PORT     - Default MySQL port (3306)
- *   MYSQL_USER     - Default MySQL username
- *   MYSQL_PASSWORD - Default MySQL password
- *   MYSQL_DATABASE - Default MySQL database name
- *   GEMINI_API_KEY - Optional server-side Gemini API key for /api/ai/analyze-label
+ * Security controls:
+ *   - Requires Bearer / `X-Bridge-Token` authentication verified with
+ *     `crypto.timingSafeEqual` on every endpoint except minimal `GET /api/health`.
+ *   - Never emits wildcard CORS (`*`). Set `SYNC_BRIDGE_CORS_ORIGIN` to a
+ *     single trusted browser origin only if web access is explicitly required.
+ *   - Never returns `passwordHash` / `password_hash` over HTTP.
+ *   - Ignores caller-supplied `mysqlConfig` payloads across all routes to
+ *     prevent SSRF / internal port scanning; reads only server env vars.
+ *   - Disables `multipleStatements` and enforces verified TLS (`MYSQL_SSL=true`).
+ *   - Blocks `admin` registration (`403`), ignores client-supplied hashes,
+ *     enforces an 8-character password minimum (`400`), rejects duplicates (`409`),
+ *     and rate-limits `/api/auth/login` (`429`) with generic error messages.
+ *
+ * Environment variables:
+ *   PORT                    - HTTP listen port (default: 47820)
+ *   SYNC_BRIDGE_TOKEN       - Secret Bearer token (strongly recommended in prod)
+ *   SYNC_BRIDGE_CORS_ORIGIN - Optional single trusted browser origin (no `*`)
+ *   MYSQL_HOST              - MySQL server hostname
+ *   MYSQL_PORT              - MySQL port (default: 3306)
+ *   MYSQL_USER              - MySQL username
+ *   MYSQL_PASSWORD          - MySQL password
+ *   MYSQL_DATABASE          - MySQL database name
+ *   MYSQL_SSL               - Set to "true" to enforce verified TLS connections
+ *   GEMINI_API_KEY          - Optional server-side Gemini key for label scans
  */
 
 const http = require('http');
-const os = require('os');
 const crypto = require('crypto');
 const mysql = require('mysql2/promise');
 
 const PORT = Number(process.env.PORT || process.env.SYNC_BRIDGE_PORT || 47820);
+const MIN_PASSWORD_LENGTH = 8;
+const RATE_LIMIT_MAX_ATTEMPTS = 5;
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const RATE_LIMIT_LOCKOUT_MS = 5 * 60 * 1000;
+const GENERIC_LOGIN_ERROR = 'Invalid username/email or password.';
 
-function getDefaultMysqlConfig() {
+const USING_ENV_TOKEN = Boolean(process.env.SYNC_BRIDGE_TOKEN && process.env.SYNC_BRIDGE_TOKEN.trim());
+const ACTIVE_BRIDGE_TOKEN = USING_ENV_TOKEN
+  ? process.env.SYNC_BRIDGE_TOKEN.trim()
+  : crypto.randomBytes(32).toString('hex');
+
+/** @type {Map<string, { count: number, firstAttemptAt: number, lockedUntil: number }>} */
+const loginAttemptMap = new Map();
+
+/**
+ * Checks whether a login bucket (`ip:username`) is currently locked out.
+ *
+ * @param {string} key Rate-limit bucket key.
+ * @returns {{ allowed: boolean, retryAfterSeconds?: number }}
+ */
+function checkRateLimit(key) {
+  const now = Date.now();
+  const entry = loginAttemptMap.get(key);
+  if (!entry) return { allowed: true };
+  if (entry.lockedUntil > now) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  if (now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS || entry.lockedUntil > 0) {
+    loginAttemptMap.delete(key);
+  }
+  return { allowed: true };
+}
+
+/**
+ * Records a failed login attempt and locks the bucket after the threshold.
+ *
+ * @param {string} key Rate-limit bucket key.
+ */
+function recordFailedLogin(key) {
+  const now = Date.now();
+  if (loginAttemptMap.size > 500) {
+    for (const [k, v] of loginAttemptMap.entries()) {
+      if (v.lockedUntil <= now && now - v.firstAttemptAt > RATE_LIMIT_WINDOW_MS) {
+        loginAttemptMap.delete(k);
+      }
+    }
+  }
+  const entry = loginAttemptMap.get(key);
+  if (!entry || now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS) {
+    loginAttemptMap.set(key, { count: 1, firstAttemptAt: now, lockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= RATE_LIMIT_MAX_ATTEMPTS) {
+    entry.lockedUntil = now + RATE_LIMIT_LOCKOUT_MS;
+  }
+}
+
+/**
+ * Clears the failed-attempt bucket after a successful authentication.
+ *
+ * @param {string} key Rate-limit bucket key.
+ */
+function clearRateLimit(key) {
+  loginAttemptMap.delete(key);
+}
+
+/**
+ * Reads the host MySQL configuration exclusively from server environment
+ * variables. Caller-supplied `mysqlConfig` payloads are ignored for SSRF safety.
+ *
+ * @returns {Object | null}
+ */
+function getHostMysqlConfig() {
   if (!process.env.MYSQL_HOST) return null;
   return {
     enabled: true,
-    host: process.env.MYSQL_HOST,
+    host: String(process.env.MYSQL_HOST).trim(),
     port: Number(process.env.MYSQL_PORT) || 3306,
-    user: process.env.MYSQL_USER || 'root',
-    password: process.env.MYSQL_PASSWORD || '',
-    database: process.env.MYSQL_DATABASE || 'lab_inventory_db',
+    user: String(process.env.MYSQL_USER || 'root').trim(),
+    password: String(process.env.MYSQL_PASSWORD || ''),
+    database: String(process.env.MYSQL_DATABASE || 'lab_inventory_db').trim(),
+    ssl: String(process.env.MYSQL_SSL || '').toLowerCase() === 'true',
     connectTimeout: 6000
   };
 }
 
-function getLanIps() {
-  const ips = [];
-  try {
-    const nets = os.networkInterfaces();
-    for (const name of Object.keys(nets)) {
-      for (const net of nets[name] || []) {
-        if (net.family === 'IPv4' && !net.internal) {
-          ips.push(net.address);
-        }
-      }
-    }
-  } catch {}
-  return ips;
+/**
+ * Extracts a bearer token from `Authorization: Bearer <token>` or `X-Bridge-Token`.
+ *
+ * @param {http.IncomingMessage} req
+ * @returns {string}
+ */
+function extractRequestToken(req) {
+  const authHeader = String(req.headers['authorization'] || '').trim();
+  if (/^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  const customHeader = req.headers['x-bridge-token'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  return '';
 }
 
-function sendJson(res, statusCode, data) {
+/**
+ * Performs a constant-time comparison between caller and server tokens.
+ *
+ * @param {string} candidate
+ * @param {string} expected
+ * @returns {boolean}
+ */
+function verifyBridgeToken(candidate, expected) {
+  if (!candidate || !expected) return false;
+  const bufA = Buffer.from(String(candidate), 'utf8');
+  const bufB = Buffer.from(String(expected), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Returns strict CORS headers only when `SYNC_BRIDGE_CORS_ORIGIN` is set to a
+ * specific origin (never `*`) matching the incoming `Origin` header.
+ *
+ * @param {http.IncomingMessage} req
+ * @returns {Object<string, string>}
+ */
+function buildCorsHeaders(req) {
+  const allowedOrigin = String(process.env.SYNC_BRIDGE_CORS_ORIGIN || '').trim();
+  const requestOrigin = String(req.headers.origin || '').trim();
+  if (!allowedOrigin || allowedOrigin === '*' || !requestOrigin || requestOrigin !== allowedOrigin) {
+    return {};
+  }
+  return {
+    'Access-Control-Allow-Origin': allowedOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Bridge-Token',
+    'Vary': 'Origin'
+  };
+}
+
+/**
+ * Strips password hashes from user objects before serializing HTTP responses.
+ *
+ * @param {Object | null} user
+ * @returns {Object | null}
+ */
+function sanitizeUser(user) {
+  if (!user || typeof user !== 'object') return user;
+  const copy = { ...user };
+  delete copy.passwordHash;
+  delete copy.password_hash;
+  return copy;
+}
+
+/**
+ * Writes a JSON response with security headers and optional strict CORS.
+ *
+ * @param {http.IncomingMessage} req
+ * @param {http.ServerResponse} res
+ * @param {number} statusCode
+ * @param {Object} data
+ */
+function sendJson(req, res, statusCode, data) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+    ...buildCorsHeaders(req)
   });
   res.end(JSON.stringify(data));
 }
 
+/**
+ * Reads and parses a JSON request body with a hard byte limit.
+ *
+ * @param {http.IncomingMessage} req
+ * @param {number} [maxBytes=15728640]
+ * @returns {Promise<Object>}
+ */
 function readJsonBody(req, maxBytes = 15 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let total = 0;
@@ -85,6 +241,14 @@ function readJsonBody(req, maxBytes = 15 * 1024 * 1024) {
   });
 }
 
+/**
+ * Verifies a plaintext password against a stored `<salt>:<hash>` scrypt digest
+ * using constant-time comparison.
+ *
+ * @param {string} candidatePassword
+ * @param {string} storedHash
+ * @returns {boolean}
+ */
 function verifyScryptPassword(candidatePassword, storedHash) {
   try {
     if (!storedHash || typeof storedHash !== 'string' || !storedHash.includes(':')) return false;
@@ -98,29 +262,27 @@ function verifyScryptPassword(candidatePassword, storedHash) {
   }
 }
 
+/**
+ * Hashes a password with a cryptographically random 16-byte salt and scrypt.
+ *
+ * @param {string} password
+ * @returns {string}
+ */
 function hashScryptPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const derivedKey = crypto.scryptSync(String(password), salt, 64);
   return `${salt}:${derivedKey.toString('hex')}`;
 }
 
-function resolveCfg(requestCfg) {
-  if (requestCfg && requestCfg.host && requestCfg.enabled !== false) {
-    return {
-      enabled: true,
-      host: String(requestCfg.host).trim(),
-      port: Number(requestCfg.port) || 3306,
-      user: String(requestCfg.user || 'root').trim(),
-      password: String(requestCfg.password || ''),
-      database: String(requestCfg.database || 'lab_inventory_db').trim(),
-      connectTimeout: Number(requestCfg.connectTimeout) || 6000
-    };
-  }
-  return getDefaultMysqlConfig();
-}
-
+/**
+ * Creates a hardened mysql2 connection pool (`multipleStatements: false` and
+ * verified TLS when `MYSQL_SSL=true`).
+ *
+ * @param {Object} cfg
+ * @returns {import('mysql2/promise').Pool}
+ */
 function createTempPool(cfg) {
-  return mysql.createPool({
+  const opts = {
     host: cfg.host,
     port: Number(cfg.port) || 3306,
     user: cfg.user,
@@ -129,10 +291,19 @@ function createTempPool(cfg) {
     connectTimeout: Number(cfg.connectTimeout) || 6000,
     waitForConnections: true,
     connectionLimit: 4,
-    multipleStatements: true
-  });
+    multipleStatements: false
+  };
+  if (cfg.ssl) {
+    opts.ssl = { rejectUnauthorized: true };
+  }
+  return mysql.createPool(opts);
 }
 
+/**
+ * Ensures required MySQL tables exist before queries execute.
+ *
+ * @param {import('mysql2/promise').Pool} p
+ */
 async function ensureSchemaOnPool(p) {
   await p.query(`
     CREATE TABLE IF NOT EXISTS \`lab_inventory\` (
@@ -231,41 +402,65 @@ function mergeKey(c) {
   return loc ? `${mpn}@@${loc}` : mpn;
 }
 
+function getClientIp(req) {
+  return String((req.socket && req.socket.remoteAddress) || 'unknown');
+}
+
 const server = http.createServer(async (req, res) => {
+  // Handle CORS preflight strictly (no wildcard `*`)
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
-    });
+    const cors = buildCorsHeaders(req);
+    if (Object.keys(cors).length === 0) {
+      res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
+      res.end();
+      return;
+    }
+    res.writeHead(204, cors);
     res.end();
     return;
   }
 
   const url = (req.url || '/').split('?')[0];
   try {
+    // Minimal unauthenticated liveness check (no LAN IPs, hosts, or DB info)
     if (req.method === 'GET' && url === '/api/health') {
-      const ips = getLanIps();
-      return sendJson(res, 200, {
+      return sendJson(req, res, 200, {
         ok: true,
         service: 'lab-inventory-sync-bridge-standalone',
         version: '2.2.0',
-        bridge: { running: true, port: PORT, lanIps: ips, urls: ips.map((ip) => `http://${ip}:${PORT}`) }
+        authRequired: true
+      });
+    }
+
+    // All remaining endpoints require a valid Bearer / X-Bridge-Token secret
+    const providedToken = extractRequestToken(req);
+    if (!verifyBridgeToken(providedToken, ACTIVE_BRIDGE_TOKEN)) {
+      return sendJson(req, res, 401, {
+        ok: false,
+        error: 'Unauthorized: Valid bridge bearer token required.'
+      });
+    }
+
+    if (req.method === 'POST' && url === '/api/mysql/config') {
+      return sendJson(req, res, 403, {
+        ok: false,
+        error: 'Remote MySQL configuration changes are disabled. Use server environment variables.'
       });
     }
 
     if (req.method === 'POST' && url === '/api/mysql/test') {
-      const body = await readJsonBody(req);
-      const cfg = resolveCfg(body.mysqlConfig || body);
-      if (!cfg) return sendJson(res, 400, { online: false, message: 'No MySQL credentials provided.' });
+      const cfg = getHostMysqlConfig();
+      if (!cfg) {
+        return sendJson(req, res, 400, { online: false, message: 'Server MYSQL_HOST environment variable is not configured.' });
+      }
       const pool = createTempPool(cfg);
       try {
         const conn = await pool.getConnection();
         await conn.ping();
         conn.release();
-        return sendJson(res, 200, { online: true, message: 'Successfully connected to MySQL database!' });
+        return sendJson(req, res, 200, { online: true, message: 'Successfully connected to MySQL database!' });
       } catch (err) {
-        return sendJson(res, 200, { online: false, message: err.message });
+        return sendJson(req, res, 200, { online: false, message: err.message });
       } finally {
         await pool.end().catch(() => {});
       }
@@ -273,8 +468,10 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url === '/api/sync') {
       const body = await readJsonBody(req);
-      const cfg = resolveCfg(body.mysqlConfig);
-      if (!cfg) return sendJson(res, 400, { ok: false, message: 'MySQL configuration is required in standalone mode.' });
+      const cfg = getHostMysqlConfig();
+      if (!cfg) {
+        return sendJson(req, res, 400, { ok: false, message: 'Server MYSQL_HOST environment variable is required in standalone mode.' });
+      }
 
       const mode = body.mode || 'merge';
       const mobileComponents = (Array.isArray(body.components) ? body.components : []).map(normalizeComponent).filter((c) => c.mpn);
@@ -344,19 +541,22 @@ const server = http.createServer(async (req, res) => {
             }))
           });
         }
-        const [userRows] = await pool.query('SELECT id, username, email, password_hash, role, can_delete_all, can_modify_inventory, can_manage_database FROM `lab_users`;');
-        const users = userRows.map((r) => ({
-          id: r.id, username: r.username, email: r.email, passwordHash: r.password_hash,
+
+        // Security: never select or transmit password_hash over the sync endpoint
+        const [userRows] = await pool.query('SELECT id, username, email, role, can_delete_all, can_modify_inventory, can_manage_database FROM `lab_users`;');
+        const users = userRows.map((r) => sanitizeUser({
+          id: r.id, username: r.username, email: r.email,
           role: r.role || 'user', canDeleteAll: Boolean(r.can_delete_all),
           canModifyInventory: Boolean(r.can_modify_inventory ?? 1), canManageDatabase: Boolean(r.can_manage_database)
         }));
+
         const [logRows] = await pool.query('SELECT id, username, action_type, mpn, change_details, changed_at FROM `inventory_audit_log` ORDER BY id DESC LIMIT 500;');
         const auditLogs = logRows.map((r) => ({
           id: r.id, username: r.username, actionType: r.action_type, mpn: r.mpn || '',
           changeDetails: r.change_details || '', changedAt: r.changed_at ? new Date(r.changed_at).toISOString().replace('T', ' ').slice(0, 19) : ''
         }));
 
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           ok: true,
           target: 'mysql',
           mode,
@@ -374,10 +574,23 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url === '/api/auth/login') {
       const body = await readJsonBody(req);
-      const cfg = resolveCfg(body.mysqlConfig);
-      if (!cfg) return sendJson(res, 400, { ok: false, error: 'MySQL configuration required.' });
+      const cfg = getHostMysqlConfig();
+      if (!cfg) return sendJson(req, res, 400, { ok: false, error: 'Server MYSQL_HOST environment variable required.' });
       const identifier = String(body.username || '').trim();
       const password = String(body.password || '');
+      if (!identifier || !password) {
+        return sendJson(req, res, 400, { ok: false, error: 'Username and password are required.' });
+      }
+
+      const rateKey = `${getClientIp(req)}:${identifier.toLowerCase()}`;
+      const limitStatus = checkRateLimit(rateKey);
+      if (!limitStatus.allowed) {
+        return sendJson(req, res, 429, {
+          ok: false,
+          error: `Too many failed login attempts. Retry in ${limitStatus.retryAfterSeconds}s.`
+        });
+      }
+
       const pool = createTempPool(cfg);
       try {
         await ensureSchemaOnPool(pool);
@@ -385,16 +598,19 @@ const server = http.createServer(async (req, res) => {
           'SELECT id, username, email, password_hash, role, can_delete_all, can_modify_inventory, can_manage_database FROM `lab_users` WHERE username = ? OR email = ? LIMIT 1;',
           [identifier, identifier.toLowerCase()]
         );
-        if (!rows || rows.length === 0) return sendJson(res, 404, { ok: false, error: 'Account not found on server.' });
-        const r = rows[0];
-        if (!verifyScryptPassword(password, r.password_hash)) return sendJson(res, 401, { ok: false, error: 'Incorrect password.' });
-        return sendJson(res, 200, {
+        const r = rows && rows.length > 0 ? rows[0] : null;
+        if (!r || !verifyScryptPassword(password, r.password_hash)) {
+          recordFailedLogin(rateKey);
+          return sendJson(req, res, 401, { ok: false, error: GENERIC_LOGIN_ERROR });
+        }
+        clearRateLimit(rateKey);
+        return sendJson(req, res, 200, {
           ok: true,
-          user: {
-            id: r.id, username: r.username, email: r.email, passwordHash: r.password_hash,
+          user: sanitizeUser({
+            id: r.id, username: r.username, email: r.email,
             role: r.role || 'user', canDeleteAll: Boolean(r.can_delete_all),
             canModifyInventory: Boolean(r.can_modify_inventory ?? 1), canManageDatabase: Boolean(r.can_manage_database)
-          }
+          })
         });
       } finally {
         await pool.end().catch(() => {});
@@ -403,35 +619,143 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url === '/api/auth/register') {
       const body = await readJsonBody(req);
-      const cfg = resolveCfg(body.mysqlConfig);
-      if (!cfg) return sendJson(res, 400, { ok: false, error: 'MySQL configuration required.' });
+      const cfg = getHostMysqlConfig();
+      if (!cfg) return sendJson(req, res, 400, { ok: false, error: 'Server MYSQL_HOST environment variable required.' });
       const username = String(body.username || '').trim();
       const email = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
-      const passwordHash = body.passwordHash || hashScryptPassword(password);
-      const isRootAdmin = username.toLowerCase() === 'admin';
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+      if (username.length < 3 || !emailRegex.test(email) || password.length < MIN_PASSWORD_LENGTH) {
+        return sendJson(req, res, 400, {
+          ok: false,
+          error: `Invalid registration details. Username >= 3 chars, valid email, password >= ${MIN_PASSWORD_LENGTH} chars required.`
+        });
+      }
+
+      if (username.toLowerCase() === 'admin') {
+        return sendJson(req, res, 403, {
+          ok: false,
+          error: 'Registering the reserved "admin" account over the Sync Bridge is not permitted.'
+        });
+      }
+
+      // Always hash server-side; ignore any client-supplied passwordHash
+      const passwordHash = hashScryptPassword(password);
       const pool = createTempPool(cfg);
       try {
         await ensureSchemaOnPool(pool);
-        await pool.query(
-          'INSERT INTO `lab_users` (`username`, `email`, `password_hash`, `role`, `can_delete_all`, `can_modify_inventory`, `can_manage_database`) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE `email` = VALUES(`email`);',
-          [username, email, passwordHash, isRootAdmin ? 'admin' : 'user', isRootAdmin ? 1 : 0, 1, isRootAdmin ? 1 : 0]
+        const [existing] = await pool.query(
+          'SELECT id FROM `lab_users` WHERE username = ? OR email = ? LIMIT 1;',
+          [username, email]
         );
-        return sendJson(res, 200, {
+        if (existing && existing.length > 0) {
+          return sendJson(req, res, 409, { ok: false, error: 'An account with that username or email already exists.' });
+        }
+        await pool.query(
+          'INSERT INTO `lab_users` (`username`, `email`, `password_hash`, `role`, `can_delete_all`, `can_modify_inventory`, `can_manage_database`) VALUES (?, ?, ?, ?, 0, 1, 0);',
+          [username, email, passwordHash, 'user']
+        );
+        return sendJson(req, res, 201, {
           ok: true,
-          user: { username, email, passwordHash, role: isRootAdmin ? 'admin' : 'user', canDeleteAll: isRootAdmin, canModifyInventory: true, canManageDatabase: isRootAdmin }
+          user: sanitizeUser({
+            username, email, role: 'user',
+            canDeleteAll: false, canModifyInventory: true, canManageDatabase: false
+          })
         });
       } finally {
         await pool.end().catch(() => {});
       }
     }
 
-    return sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${url}` });
+    if (req.method === 'POST' && url === '/api/boms/delete') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(req, res, 400, { ok: false, error: 'BOM name required.' });
+      const cfg = getHostMysqlConfig();
+      if (!cfg) return sendJson(req, res, 400, { ok: false, error: 'Server MYSQL_HOST environment variable required.' });
+      const pool = createTempPool(cfg);
+      try {
+        await ensureSchemaOnPool(pool);
+        await pool.query('DELETE FROM `saved_boms` WHERE `name` = ?;', [name]);
+        return sendJson(req, res, 200, { ok: true, name });
+      } finally {
+        await pool.end().catch(() => {});
+      }
+    }
+
+    if (req.method === 'POST' && url === '/api/ai/analyze-label') {
+      const body = await readJsonBody(req);
+      const apiKey = String(process.env.GEMINI_API_KEY || body.apiKey || '').trim();
+      const imageBase64 = String(body.imageBase64 || '').trim();
+      const mimeType = String(body.mimeType || 'image/jpeg');
+      if (!apiKey) {
+        return sendJson(req, res, 400, { ok: false, error: 'No Gemini API key configured on bridge or mobile app.' });
+      }
+      if (!imageBase64) {
+        return sendJson(req, res, 400, { ok: false, error: 'No image data provided.' });
+      }
+
+      const schema = {
+        type: 'object',
+        properties: {
+          mpn: { type: 'string' },
+          quantity: { type: 'integer' },
+          componentType: { type: 'string' },
+          value: { type: 'string' },
+          footprint: { type: 'string' },
+          supplier: { type: 'string' },
+          supplierPartNo: { type: 'string' },
+          customerCode: { type: 'string' },
+          notes: { type: 'string' }
+        },
+        required: ['mpn', 'quantity', 'componentType']
+      };
+
+      const prompt = 'Analyze this electronics component label/reel/bag photo and extract mpn, quantity (default 1), componentType, value, footprint, supplier, supplierPartNo, and customerCode.';
+      const apiResp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+          'Api-Revision': '2026-05-20'
+        },
+        body: JSON.stringify({
+          model: 'gemini-3.5-flash-lite',
+          input: [
+            { type: 'text', text: prompt },
+            { type: 'image', data: imageBase64, mime_type: mimeType }
+          ],
+          response_format: { type: 'text', mime_type: 'application/json', schema }
+        })
+      });
+      const rawJson = await apiResp.json();
+      if (!apiResp.ok) {
+        return sendJson(req, res, apiResp.status, { ok: false, error: rawJson?.error?.message || 'Gemini API request failed.' });
+      }
+      const steps = Array.isArray(rawJson.steps) ? rawJson.steps : [];
+      let textOut = '';
+      for (const s of steps) {
+        if (s.type === 'model_output' && Array.isArray(s.content)) {
+          for (const part of s.content) {
+            if (part.type === 'text' && part.text) textOut += part.text;
+          }
+        }
+      }
+      return sendJson(req, res, 200, { ok: true, data: JSON.parse(textOut || '{}') });
+    }
+
+    return sendJson(req, res, 404, { ok: false, error: `Unknown endpoint: ${url}` });
   } catch (err) {
-    return sendJson(res, 500, { ok: false, error: err.message });
+    return sendJson(req, res, 500, { ok: false, error: err.message });
   }
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Lab Inventory Standalone Sync Bridge listening on port ${PORT}`);
+  console.log(`Lab Inventory Standalone Sync Bridge listening on port ${PORT} (Bearer token auth ENABLED)`);
+  if (!USING_ENV_TOKEN) {
+    console.warn('[SECURITY] SYNC_BRIDGE_TOKEN env var is not set. Generated an ephemeral token for this session:');
+    console.warn(`           ${ACTIVE_BRIDGE_TOKEN}`);
+    console.warn('           Set SYNC_BRIDGE_TOKEN explicitly in production deployments.');
+  }
 });

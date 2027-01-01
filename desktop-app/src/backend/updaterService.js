@@ -2,27 +2,120 @@
  * ============================================================================
  * GitHub Repository Release Update Service
  * ============================================================================
- * Checks github.com/AhmedAbo-Eita/Electronics_Lab_Inventory/releases for new
- * desktop versions, compares semver tags, and downloads updates.
+ * Checks `github.com/AhmedAbo-Eita/Electronics_Lab_Inventory/releases` for new
+ * desktop versions, compares semver tags, and securely downloads releases.
+ *
+ * Security controls:
+ *   - Explicit HTTPS hostname allowlist restricted to GitHub release domains
+ *     for both metadata checks, downloads, and redirects (max 5 redirects).
+ *   - Filename sanitization via `path.basename` + strict containment check
+ *     inside the Downloads directory (prevents path traversal).
+ *   - Streaming SHA-256 digest returned with each downloaded file.
+ *   - `runInstaller` and `openDownloadedFile` only operate on the exact file
+ *     path downloaded by this process during the current session (prevents
+ *     arbitrary local executable invocation from the renderer).
  */
 
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { app, shell } = require('electron');
+const crypto = require('crypto');
 const appSettings = require('./appSettings');
 
 const GITHUB_OWNER = 'AhmedAbo-Eita';
 const GITHUB_REPO = 'Electronics_Lab_Inventory';
+const MAX_REDIRECTS = 5;
+
+const ALLOWED_GITHUB_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com'
+]);
+
+/** @type {string | null} Exact resolved path of the last asset downloaded by this module. */
+let lastDownloadedFilePath = null;
 
 /**
- * Performs an HTTPS GET request with User-Agent and follows redirects.
- * @param {string} urlStr
+ * Lazily retrieves Electron's `{ app, shell }` when running inside Electron so
+ * headless unit tests can import and validate this service safely.
+ */
+function getElectron() {
+  try {
+    return require('electron');
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Validates that a URL uses HTTPS and targets an allowlisted GitHub host.
+ *
+ * @param {string} urlStr URL to validate.
+ * @returns {URL} Parsed, validated URL object.
+ * @throws {Error} When the URL is invalid, non-HTTPS, or off-allowlist.
+ */
+function validateGitHubHttpsUrl(urlStr) {
+  let parsed;
+  try {
+    parsed = new URL(String(urlStr || ''));
+  } catch {
+    throw new Error('Invalid update URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Update URL must use HTTPS.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_GITHUB_HOSTS.has(host)) {
+    throw new Error(`Disallowed update host: ${host}`);
+  }
+  return parsed;
+}
+
+/**
+ * Sanitizes a release asset filename and confirms its resolved destination
+ * stays strictly inside `downloadsFolder`.
+ *
+ * @param {string} assetName Untrusted asset filename.
+ * @param {string} downloadsFolder Target Downloads directory.
+ * @returns {{ fileName: string, destPath: string }}
+ * @throws {Error} When the filename is invalid or attempts path traversal.
+ */
+function resolveSafeDownloadPath(assetName, downloadsFolder) {
+  const raw = String(assetName || 'Lab_Inventory_Setup.exe');
+  // Normalize Windows/POSIX separators before stripping directory components
+  if (raw.includes('..') || raw.includes('/') || raw.includes('\\')) {
+    throw new Error('Invalid asset filename: path traversal characters are not allowed.');
+  }
+  const baseName = path.basename(raw).replace(/[\x00-\x1f<>:"|?*]/g, '').trim();
+  if (!baseName || baseName === '.' || baseName === '..') {
+    throw new Error('Invalid asset filename.');
+  }
+  const resolvedDir = path.resolve(downloadsFolder);
+  const resolvedDest = path.resolve(resolvedDir, baseName);
+  if (!resolvedDest.startsWith(resolvedDir + path.sep)) {
+    throw new Error('Resolved download path escapes the Downloads folder.');
+  }
+  return { fileName: baseName, destPath: resolvedDest };
+}
+
+/**
+ * Performs an allowlisted HTTPS GET request with User-Agent and bounded redirects.
+ *
+ * @param {string} urlStr Target GitHub API URL.
+ * @param {number} [redirectCount=0] Internal redirect depth counter.
  * @returns {Promise<{ statusCode: number, headers: Object, body: string }>}
  */
-function httpsGet(urlStr) {
+function httpsGet(urlStr, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(urlStr);
+    let parsed;
+    try {
+      parsed = validateGitHubHttpsUrl(urlStr);
+    } catch (err) {
+      return reject(err);
+    }
+
     const options = {
       hostname: parsed.hostname,
       path: parsed.pathname + parsed.search,
@@ -33,9 +126,14 @@ function httpsGet(urlStr) {
     };
 
     https.get(options, (res) => {
-      // Follow standard 301/302 redirects
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return httpsGet(res.headers.location).then(resolve).catch(reject);
+        if (redirectCount >= MAX_REDIRECTS) {
+          res.resume();
+          return reject(new Error('Too many redirects while contacting GitHub.'));
+        }
+        const nextUrl = new URL(res.headers.location, parsed).toString();
+        res.resume();
+        return httpsGet(nextUrl, redirectCount + 1).then(resolve).catch(reject);
       }
 
       let data = '';
@@ -56,8 +154,10 @@ function httpsGet(urlStr) {
 }
 
 /**
- * Normalizes a semver string for numeric comparison.
- * e.g. "v2.1.0" -> [2, 1, 0]
+ * Normalizes a semver string for numeric comparison (e.g. "v2.1.0" -> [2, 1, 0]).
+ *
+ * @param {string} vStr
+ * @returns {number[]}
  */
 function parseSemver(vStr) {
   if (!vStr) return [0, 0, 0];
@@ -71,7 +171,11 @@ function parseSemver(vStr) {
 }
 
 /**
- * Compares two semver strings: a > b ? 1 : a < b ? -1 : 0
+ * Compares two semver strings: returns 1 if a > b, -1 if a < b, 0 if equal.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
  */
 function compareSemver(a, b) {
   const pA = parseSemver(a);
@@ -84,13 +188,14 @@ function compareSemver(a, b) {
 }
 
 /**
- * Checks GitHub repository releases for a newer version than current app.
+ * Checks GitHub repository releases for a newer version than the running app.
  *
  * @param {Object} [options]
- * @param {boolean} [options.simulate] If true, simulates a newer update for testing UI
+ * @param {boolean} [options.simulate] If true, returns a demo release payload for UI testing.
  * @returns {Promise<Object>}
  */
 async function checkForUpdates(options = {}) {
+  const { app } = getElectron();
   const currentVersion = app ? app.getVersion() : '2.2.0';
   const nowIso = new Date().toISOString();
   appSettings.saveSettings({ lastUpdateCheck: nowIso });
@@ -102,7 +207,7 @@ async function checkForUpdates(options = {}) {
       currentVersion,
       latestVersion: '2.2.1',
       releaseName: 'Lab Inventory v2.2.1 (Demo Release)',
-      releaseNotes: '### What\'s New in v2.2.1\n- Performance enhancements and automated database sync updates\n- Interactive duplicate MPN resolution with multi-location storage\n- Windows Setup installer prioritization in auto-updater',
+      releaseNotes: "### What's New in v2.2.1\n- Performance enhancements and automated database sync updates\n- Interactive duplicate MPN resolution with multi-location storage\n- Windows Setup installer prioritization in auto-updater",
       publishedAt: nowIso,
       htmlUrl: `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`,
       downloadUrl: `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v2.2.1/Lab_Inventory_Setup_2.2.1.exe`,
@@ -147,7 +252,6 @@ async function checkForUpdates(options = {}) {
       };
     }
 
-    // Filter non-draft releases
     const validReleases = releases.filter((r) => !r.draft);
     if (validReleases.length === 0) {
       return {
@@ -167,7 +271,6 @@ async function checkForUpdates(options = {}) {
     const isAhead = cmp < 0;
     const isMatching = cmp === 0;
 
-    // Look for Windows executable installer in assets (prioritize Setup / Installer over Portable)
     let assetName = '';
     let downloadUrl = '';
     let assetSize = '';
@@ -175,20 +278,17 @@ async function checkForUpdates(options = {}) {
     let portableAsset = null;
 
     if (Array.isArray(latest.assets) && latest.assets.length > 0) {
-      // 1. Explicit Installer executable (.exe with 'setup', 'installer', or 'install', and NOT 'portable')
       installerAsset = latest.assets.find((a) => {
         if (!a.name || !a.name.toLowerCase().endsWith('.exe')) return false;
         const lower = a.name.toLowerCase();
         return (lower.includes('setup') || lower.includes('installer') || lower.includes('install')) && !lower.includes('portable');
       });
 
-      // 2. Identify portable executable if published alongside installer
       portableAsset = latest.assets.find((a) => {
         if (!a.name || !a.name.toLowerCase().endsWith('.exe')) return false;
         return a.name.toLowerCase().includes('portable');
       });
 
-      // 3. Fallback: Any .exe that is NOT portable
       if (!installerAsset) {
         installerAsset = latest.assets.find((a) => {
           if (!a.name || !a.name.toLowerCase().endsWith('.exe')) return false;
@@ -196,7 +296,6 @@ async function checkForUpdates(options = {}) {
         });
       }
 
-      // 4. Fallback: Any .exe asset
       const targetAsset = installerAsset || latest.assets.find((a) => a.name && a.name.toLowerCase().endsWith('.exe')) || latest.assets[0];
 
       if (targetAsset) {
@@ -241,32 +340,54 @@ async function checkForUpdates(options = {}) {
 }
 
 /**
- * Downloads a release asset directly to user's Downloads folder with progress tracking.
+ * Downloads an allowlisted GitHub release asset to the user's Downloads folder,
+ * tracking progress and computing a SHA-256 integrity hash.
  *
  * @param {Object} params
- * @param {string} params.downloadUrl
- * @param {string} params.assetName
- * @param {(progress: { percent: number, transferred: number, total: number }) => void} onProgress
- * @returns {Promise<{ ok: boolean, filePath?: string, error?: string }>}
+ * @param {string} params.downloadUrl HTTPS GitHub release URL.
+ * @param {string} params.assetName Target filename (sanitized against traversal).
+ * @param {(progress: { percent: number, transferred: number, total: number }) => void} [onProgress]
+ * @returns {Promise<{ ok: boolean, filePath?: string, fileName?: string, sha256?: string, error?: string }>}
  */
-function downloadReleaseAsset({ downloadUrl, assetName }, onProgress) {
+function downloadReleaseAsset({ downloadUrl, assetName } = {}, onProgress) {
   return new Promise((resolve) => {
     if (!downloadUrl) {
       return resolve({ ok: false, error: 'Download URL is missing.' });
     }
 
-    const fileName = assetName || 'Lab_Inventory_Setup.exe';
+    try {
+      validateGitHubHttpsUrl(downloadUrl);
+    } catch (err) {
+      return resolve({ ok: false, error: err.message });
+    }
+
+    const { app } = getElectron();
     const downloadsFolder = app ? app.getPath('downloads') : path.join(process.cwd(), 'downloads');
+    let safeTarget;
+    try {
+      safeTarget = resolveSafeDownloadPath(assetName, downloadsFolder);
+    } catch (err) {
+      return resolve({ ok: false, error: err.message });
+    }
+
     if (!fs.existsSync(downloadsFolder)) {
       try {
         fs.mkdirSync(downloadsFolder, { recursive: true });
-      } catch {}
+      } catch (err) {
+        return resolve({ ok: false, error: `Could not create Downloads directory: ${err.message}` });
+      }
     }
-    const destPath = path.join(downloadsFolder, fileName);
-    const fileStream = fs.createWriteStream(destPath);
 
-    function startDownload(targetUrl) {
-      const parsed = new URL(targetUrl);
+    const { fileName, destPath } = safeTarget;
+
+    function startDownload(targetUrl, redirectCount = 0) {
+      let parsed;
+      try {
+        parsed = validateGitHubHttpsUrl(targetUrl);
+      } catch (err) {
+        return resolve({ ok: false, error: err.message });
+      }
+
       const options = {
         hostname: parsed.hostname,
         path: parsed.pathname + parsed.search,
@@ -276,22 +397,28 @@ function downloadReleaseAsset({ downloadUrl, assetName }, onProgress) {
       };
 
       https.get(options, (res) => {
-        // Follow redirects (e.g. GitHub to AWS S3)
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return startDownload(res.headers.location);
+          res.resume();
+          if (redirectCount >= MAX_REDIRECTS) {
+            return resolve({ ok: false, error: 'Too many redirects while downloading update.' });
+          }
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          return startDownload(nextUrl, redirectCount + 1);
         }
 
         if (res.statusCode !== 200) {
-          fileStream.close();
-          fs.unlink(destPath, () => {});
+          res.resume();
           return resolve({ ok: false, error: `Download failed with HTTP ${res.statusCode}` });
         }
 
+        const fileStream = fs.createWriteStream(destPath);
+        const hash = crypto.createHash('sha256');
         const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
         let transferredBytes = 0;
 
         res.on('data', (chunk) => {
           transferredBytes += chunk.length;
+          hash.update(chunk);
           fileStream.write(chunk);
           if (totalBytes > 0 && typeof onProgress === 'function') {
             const percent = Math.min(100, Math.round((transferredBytes / totalBytes) * 100));
@@ -300,32 +427,62 @@ function downloadReleaseAsset({ downloadUrl, assetName }, onProgress) {
         });
 
         res.on('end', () => {
-          fileStream.end();
-          if (typeof onProgress === 'function') {
-            onProgress({ percent: 100, transferred: transferredBytes, total: totalBytes });
-          }
-          resolve({ ok: true, filePath: destPath, fileName });
+          fileStream.end(() => {
+            const sha256 = hash.digest('hex');
+            // Record the exact verified download location for `runInstaller`
+            lastDownloadedFilePath = destPath;
+            if (typeof onProgress === 'function') {
+              onProgress({ percent: 100, transferred: transferredBytes, total: totalBytes });
+            }
+            resolve({ ok: true, filePath: destPath, fileName, sha256 });
+          });
+        });
+
+        res.on('error', (err) => {
+          fileStream.close();
+          fs.unlink(destPath, () => {});
+          resolve({ ok: false, error: err.message });
         });
       }).on('error', (err) => {
-        fileStream.close();
-        fs.unlink(destPath, () => {});
         resolve({ ok: false, error: err.message });
       });
     }
 
-    startDownload(downloadUrl);
+    startDownload(downloadUrl, 0);
   });
 }
 
 /**
- * Opens a downloaded file or reveals it in Explorer.
+ * Verifies that a caller-supplied path matches the exact asset downloaded by
+ * `downloadReleaseAsset` during this session.
+ *
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function isApprovedDownloadPath(filePath) {
+  if (!lastDownloadedFilePath || !filePath || typeof filePath !== 'string') {
+    return false;
+  }
+  return path.resolve(filePath) === path.resolve(lastDownloadedFilePath);
+}
+
+/**
+ * Reveals the recently downloaded update asset in File Explorer.
+ * Rejects arbitrary paths that were not downloaded by `downloadReleaseAsset`.
+ *
+ * @param {string} filePath
+ * @returns {{ ok: boolean, error?: string }}
  */
 function openDownloadedFile(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!isApprovedDownloadPath(filePath)) {
+    return { ok: false, error: 'Blocked: Only files downloaded by the built-in updater can be opened.' };
+  }
+  if (!fs.existsSync(lastDownloadedFilePath)) {
     return { ok: false, error: 'File not found on disk.' };
   }
+  const { shell } = getElectron();
   try {
-    shell.showItemInFolder(filePath);
+    shell.showItemInFolder(lastDownloadedFilePath);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -333,16 +490,22 @@ function openDownloadedFile(filePath) {
 }
 
 /**
- * Executes a downloaded installer to start the Windows Setup wizard.
+ * Launches the recently downloaded installer executable.
+ * Rejects arbitrary paths supplied by the renderer process.
+ *
  * @param {string} filePath
  * @returns {Promise<{ ok: boolean, error?: string }>}
  */
 async function runInstaller(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!isApprovedDownloadPath(filePath)) {
+    return { ok: false, error: 'Blocked: Only the installer downloaded by the built-in updater can be executed.' };
+  }
+  if (!fs.existsSync(lastDownloadedFilePath)) {
     return { ok: false, error: 'Installer file not found on disk.' };
   }
+  const { shell } = getElectron();
   try {
-    const errorMsg = await shell.openPath(filePath);
+    const errorMsg = await shell.openPath(lastDownloadedFilePath);
     if (errorMsg) {
       return { ok: false, error: errorMsg };
     }
@@ -356,5 +519,7 @@ module.exports = {
   checkForUpdates,
   downloadReleaseAsset,
   openDownloadedFile,
-  runInstaller
+  runInstaller,
+  validateGitHubHttpsUrl,
+  resolveSafeDownloadPath
 };

@@ -1,20 +1,28 @@
 /**
  * ============================================================================
- * Spreadsheet & CSV Helper (Excel .xlsx / .xls & RFC-4180 CSV Engine)
+ * Spreadsheet & CSV Helper (ExcelJS .xlsx & RFC-4180 CSV Engine)
  * ============================================================================
- * Provides robust, user-friendly importing and exporting for:
+ * Provides secure, async importing and exporting for:
  *   - Inventory Component Sheets (Excel .xlsx / CSV)
  *   - BOM Assemblies & Bill of Materials (Excel .xlsx / CSV)
  *   - BOM Availability & Shortage Reports
+ *   - Assembly Component Pick / Kitting Lists
  *   - Clean Starter Excel / CSV Templates
  *
- * All imported spreadsheet data is transferred directly into the application's
- * persistent database (local SQLite and optional online MySQL).
+ * Security notes:
+ *   - Replaces the legacy `xlsx` (SheetJS 0.18.5) dependency with `exceljs`
+ *     to mitigate Prototype Pollution (GHSA-4r6h-8v6p-xvw6) and ReDoS
+ *     (GHSA-5pgg-2g8v-p4x9) advisories.
+ *   - Legacy binary `.xls` files are rejected with clear guidance to re-save
+ *     as `.xlsx` or `.csv`.
+ *   - Formula objects are flattened to their cached primitive result (never
+ *     evaluated), and CSV string exports neutralize leading formula-trigger
+ *     characters (`=`, `+`, `-`, `@`, tab, CR) against spreadsheet formula
+ *     injection.
  */
 
-const fs = require('fs');
 const path = require('path');
-const XLSX = require('xlsx');
+const ExcelJS = require('exceljs');
 
 /**
  * Standard starter inventory examples for the Excel/CSV template.
@@ -30,7 +38,10 @@ const TEMPLATE_SAMPLE_ROWS = [
 ];
 
 /**
- * Normalizes header string for fuzzy matching across CAD/EDA outputs.
+ * Normalizes a header string for fuzzy matching across CAD/EDA exports.
+ *
+ * @param {*} str Raw header value.
+ * @returns {string} Lowercase alphanumeric string.
  */
 function normalizeHeader(str) {
   return String(str || '')
@@ -40,7 +51,143 @@ function normalizeHeader(str) {
 }
 
 /**
- * Determines column indices from header row for inventory import.
+ * Safely extracts a primitive scalar value from an ExcelJS cell value
+ * (handles rich text, hyperlinks, formula cached results, and dates).
+ *
+ * @param {*} val Raw `cell.value` from ExcelJS.
+ * @returns {string | number | boolean} Safe scalar value.
+ */
+function unwrapCellValue(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    return val;
+  }
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  if (typeof val === 'object') {
+    if (Array.isArray(val.richText)) {
+      return val.richText.map((part) => (part && part.text ? String(part.text) : '')).join('');
+    }
+    if (val.result !== undefined && val.result !== null) {
+      return unwrapCellValue(val.result);
+    }
+    if (val.text !== undefined && val.text !== null) {
+      return String(val.text);
+    }
+    if (val.hyperlink !== undefined && val.hyperlink !== null) {
+      return String(val.hyperlink);
+    }
+  }
+  return '';
+}
+
+/**
+ * Neutralizes potential CSV formula injection (DDE/macro execution) on string
+ * cells that start with spreadsheet formula trigger characters.
+ *
+ * @param {*} value Cell value to write.
+ * @param {boolean} isCsv True when exporting to CSV format.
+ * @returns {*} Original value or single-quote-prefixed string.
+ */
+function sanitizeExportCell(value, isCsv) {
+  if (!isCsv || typeof value !== 'string') return value;
+  if (/^[=+\-@\t\r]/.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
+/**
+ * Loads the first worksheet of an `.xlsx` or `.csv` file into a 2D array of
+ * unwrapped scalar values.
+ *
+ * @param {string} filePath Absolute path to the spreadsheet file.
+ * @returns {Promise<{ ok: boolean, rows?: Array<Array>, error?: string }>}
+ */
+async function readFirstSheetRows(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (ext === '.xls') {
+    return {
+      ok: false,
+      error:
+        'Legacy binary .xls files are not supported for security reasons.\n\n' +
+        'Please save or export your file as Excel (.xlsx) or CSV (.csv) and try again.'
+    };
+  }
+
+  const workbook = new ExcelJS.Workbook();
+  if (ext === '.csv') {
+    await workbook.csv.readFile(filePath);
+  } else if (ext === '.xlsx') {
+    await workbook.xlsx.readFile(filePath);
+  } else {
+    return {
+      ok: false,
+      error: `Unsupported spreadsheet format "${ext || 'unknown'}". Please use .xlsx or .csv.`
+    };
+  }
+
+  const sheet = workbook.worksheets[0];
+  if (!sheet) {
+    return { ok: false, error: 'The selected spreadsheet file contains no sheets.' };
+  }
+
+  const rawRows = [];
+  const maxCols = Math.max(1, sheet.columnCount || 0);
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    const colCount = Math.max(maxCols, row.cellCount || 0);
+    const out = [];
+    for (let c = 1; c <= colCount; c++) {
+      out.push(unwrapCellValue(row.getCell(c).value));
+    }
+    rawRows.push(out);
+  });
+
+  return { ok: true, rows: rawRows };
+}
+
+/**
+ * Writes a 2D array of rows to an `.xlsx` or `.csv` file with optional Excel
+ * column widths.
+ *
+ * @param {string} filePath Target output path.
+ * @param {string} sheetName Worksheet tab name (for `.xlsx`).
+ * @param {Array<Array>} data Rows including header row at index 0.
+ * @param {Array<number>} [colWidths=[]] Optional column character widths.
+ * @returns {Promise<{ ok: boolean, path: string }>}
+ */
+async function writeWorkbook(filePath, sheetName, data, colWidths = []) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  const isCsv = ext === '.csv';
+
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet(sheetName);
+
+  for (const row of data) {
+    sheet.addRow(row.map((cell) => sanitizeExportCell(cell, isCsv)));
+  }
+
+  if (!isCsv && Array.isArray(colWidths) && colWidths.length > 0) {
+    colWidths.forEach((wch, idx) => {
+      sheet.getColumn(idx + 1).width = wch;
+    });
+  }
+
+  if (isCsv) {
+    await workbook.csv.writeFile(filePath);
+  } else {
+    await workbook.xlsx.writeFile(filePath);
+  }
+
+  return { ok: true, path: filePath };
+}
+
+/**
+ * Determines column indices from the header row for inventory import.
+ *
+ * @param {Array} headers First row values.
+ * @returns {Object<string, number>} Map of logical field names to column indices (-1 if absent).
  */
 function resolveInventoryColumns(headers) {
   const mapping = {
@@ -93,23 +240,18 @@ function resolveInventoryColumns(headers) {
 }
 
 /**
- * Reads an Excel (.xlsx / .xls) or CSV file and extracts inventory components.
+ * Reads an Excel (`.xlsx`) or CSV file and extracts inventory components.
  *
- * @param {string} filePath
- * @returns {{ ok: boolean, list?: Array, baseName?: string, error?: string }}
+ * @param {string} filePath Absolute path to the source spreadsheet.
+ * @returns {Promise<{ ok: boolean, list?: Array, baseName?: string, error?: string }>}
  */
-function readInventorySpreadsheet(filePath) {
+async function readInventorySpreadsheet(filePath) {
   try {
-    const workbook = XLSX.readFile(filePath, { type: 'file', cellDates: true });
-    const firstSheetName = workbook.SheetNames[0];
-    if (!firstSheetName) {
-      return { ok: false, error: 'The selected spreadsheet file contains no sheets.' };
-    }
+    const loaded = await readFirstSheetRows(filePath);
+    if (!loaded.ok) return loaded;
 
-    const sheet = workbook.Sheets[firstSheetName];
-    const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
-
-    if (!rawRows || rawRows.length < 2) {
+    const rawRows = loaded.rows || [];
+    if (rawRows.length < 2) {
       return { ok: false, error: 'The selected file is empty or missing a data header row.' };
     }
 
@@ -121,7 +263,7 @@ function readInventorySpreadsheet(filePath) {
         ok: false,
         error:
           "Could not find a 'Manufacturer Part Number' (or 'MPN' / 'Part Number') column.\n\n" +
-          "Please verify that the first row of your Excel or CSV file includes standard column headers."
+          'Please verify that the first row of your Excel or CSV file includes standard column headers.'
       };
     }
 
@@ -167,7 +309,7 @@ function readInventorySpreadsheet(filePath) {
       const supplierPartNo = mapping.supplierPartNo !== -1 ? String(row[mapping.supplierPartNo] || '').trim() : '';
       let supplier = mapping.supplier !== -1 ? String(row[mapping.supplier] || '').trim() : '';
 
-      // Auto-detect supplier from supplierPartNo if not explicitly set
+      // Auto-detect supplier from supplierPartNo format if omitted
       if (!supplier && supplierPartNo) {
         const cleanSpn = supplierPartNo.trim().toUpperCase();
         if (/^C\d{4,10}$/i.test(cleanSpn)) {
@@ -207,13 +349,13 @@ function readInventorySpreadsheet(filePath) {
 }
 
 /**
- * Writes components to an Excel (.xlsx) or CSV file.
+ * Writes components to an Excel (`.xlsx`) or CSV file.
  *
- * @param {string} filePath
- * @param {Array} components
- * @returns {{ ok: boolean, error?: string }}
+ * @param {string} filePath Target file path.
+ * @param {Array} [components=[]] Inventory records to export.
+ * @returns {Promise<{ ok: boolean, path?: string, error?: string }>}
  */
-function writeInventorySpreadsheet(filePath, components = []) {
+async function writeInventorySpreadsheet(filePath, components = []) {
   try {
     const data = [
       [
@@ -249,65 +391,37 @@ function writeInventorySpreadsheet(filePath, components = []) {
       ]);
     }
 
-    const ws = XLSX.utils.aoa_to_sheet(data);
-
-    // Set nice column widths for Excel
-    ws['!cols'] = [
-      { wch: 26 }, // MPN
-      { wch: 12 }, // Quantity
-      { wch: 18 }, // Type
-      { wch: 22 }, // Value
-      { wch: 16 }, // Footprint
-      { wch: 24 }, // Location
-      { wch: 18 }, // Customer Code
-      { wch: 16 }, // Min Stock Alert
-      { wch: 14 }, // Unit Price ($)
-      { wch: 32 }, // Datasheet URL
-      { wch: 24 }, // Supplier Part Number
-      { wch: 16 }  // Supplier
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Lab Inventory');
-
-    const ext = path.extname(filePath).toLowerCase();
-    const bookType = ext === '.csv' ? 'csv' : 'xlsx';
-
-    XLSX.writeFile(wb, filePath, { bookType });
-    return { ok: true, path: filePath };
+    const colWidths = [26, 12, 18, 22, 16, 24, 18, 16, 14, 32, 24, 16];
+    return await writeWorkbook(filePath, 'Lab Inventory', data, colWidths);
   } catch (err) {
     return { ok: false, error: `Failed to write file: ${err.message}` };
   }
 }
 
 /**
- * Generates and saves a clean starter template (.xlsx or .csv).
+ * Generates and saves a clean starter template (`.xlsx` or `.csv`).
  *
- * @param {string} filePath
- * @returns {{ ok: boolean, error?: string }}
+ * @param {string} filePath Target file path.
+ * @returns {Promise<{ ok: boolean, path?: string, error?: string }>}
  */
-function writeTemplateSpreadsheet(filePath) {
+async function writeTemplateSpreadsheet(filePath) {
   return writeInventorySpreadsheet(filePath, TEMPLATE_SAMPLE_ROWS);
 }
 
 /**
- * Reads a BOM file (Excel .xlsx / .xls or CSV) and extracts required parts.
+ * Reads a BOM file (Excel `.xlsx` or CSV) and extracts required parts,
+ * automatically merging duplicate MPN rows by summing quantities.
  *
- * @param {string} filePath
- * @returns {{ ok: boolean, list?: Array, baseName?: string, error?: string }}
+ * @param {string} filePath Absolute path to the BOM file.
+ * @returns {Promise<{ ok: boolean, list?: Array, baseName?: string, error?: string }>}
  */
-function readBomSpreadsheet(filePath) {
+async function readBomSpreadsheet(filePath) {
   try {
-    const workbook = XLSX.readFile(filePath, { type: 'file' });
-    const firstSheetName = workbook.SheetNames[0];
-    if (!firstSheetName) {
-      return { ok: false, error: 'The selected BOM file contains no sheets.' };
-    }
+    const loaded = await readFirstSheetRows(filePath);
+    if (!loaded.ok) return loaded;
 
-    const sheet = workbook.Sheets[firstSheetName];
-    const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
-
-    if (!rawRows || rawRows.length < 2) {
+    const rawRows = loaded.rows || [];
+    if (rawRows.length < 2) {
       return { ok: false, error: 'The selected BOM file is empty or missing headers.' };
     }
 
@@ -408,15 +522,15 @@ function readBomSpreadsheet(filePath) {
 }
 
 /**
- * Exports full BOM Availability & Shortage Report to Excel (.xlsx) or CSV.
+ * Exports a full BOM Availability & Shortage Report to Excel (`.xlsx`) or CSV.
  *
- * @param {string} filePath
- * @param {string} boardName
- * @param {number} boardsCount
- * @param {Array} analysisItems
- * @returns {{ ok: boolean, error?: string }}
+ * @param {string} filePath Target output path.
+ * @param {string} boardName Project or PCB name.
+ * @param {number} boardsCount Number of boards to build.
+ * @param {Array} [analysisItems=[]] Computed BOM analysis rows.
+ * @returns {Promise<{ ok: boolean, path?: string, error?: string }>}
  */
-function writeBomReportSpreadsheet(filePath, boardName, boardsCount, analysisItems = []) {
+async function writeBomReportSpreadsheet(filePath, boardName, boardsCount, analysisItems = []) {
   try {
     const headers = [
       'Board Name',
@@ -456,48 +570,23 @@ function writeBomReportSpreadsheet(filePath, boardName, boardsCount, analysisIte
       ]);
     }
 
-    const ws = XLSX.utils.aoa_to_sheet(data);
-    ws['!cols'] = [
-      { wch: 22 }, // Board Name
-      { wch: 14 }, // Boards Count
-      { wch: 26 }, // MPN
-      { wch: 18 }, // Type
-      { wch: 20 }, // Value
-      { wch: 16 }, // Footprint
-      { wch: 22 }, // Designator
-      { wch: 12 }, // Qty / Board
-      { wch: 14 }, // Total Required
-      { wch: 16 }, // Available in Lab
-      { wch: 12 }, // Shortage
-      { wch: 22 }, // Lab Location
-      { wch: 18 }  // Status
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'BOM Availability Report');
-
-    const ext = path.extname(filePath).toLowerCase();
-    const bookType = ext === '.csv' ? 'csv' : 'xlsx';
-
-    XLSX.writeFile(wb, filePath, { bookType });
-    return { ok: true, path: filePath };
+    const colWidths = [22, 14, 26, 18, 20, 16, 22, 12, 14, 16, 12, 22, 18];
+    return await writeWorkbook(filePath, 'BOM Availability Report', data, colWidths);
   } catch (err) {
     return { ok: false, error: `Failed to write BOM report: ${err.message}` };
   }
 }
 
 /**
- * Writes an Assembly Component Pick / Kitting List to an Excel (.xlsx) or CSV file.
- * Formats components with required quantities calculated for the assigned number of boards,
- * reference designators, and lab storage locations for assembly.
+ * Writes an Assembly Component Pick / Kitting List to Excel (`.xlsx`) or CSV.
  *
- * @param {string} filePath Target file path (.xlsx or .csv)
- * @param {string} boardName Name of the PCB assembly/project
- * @param {number} boardsCount Number of boards to assemble
- * @param {Array} analysisItems Calculated BOM analysis items
- * @returns {{ ok: boolean, error?: string, path?: string }}
+ * @param {string} filePath Target file path (`.xlsx` or `.csv`).
+ * @param {string} boardName Name of the PCB assembly/project.
+ * @param {number} boardsCount Number of boards to assemble.
+ * @param {Array} [analysisItems=[]] Calculated BOM analysis items.
+ * @returns {Promise<{ ok: boolean, path?: string, error?: string }>}
  */
-function writeAssemblyPickListSpreadsheet(filePath, boardName, boardsCount, analysisItems = []) {
+async function writeAssemblyPickListSpreadsheet(filePath, boardName, boardsCount, analysisItems = []) {
   try {
     const effectiveBoard = (boardName || '').trim() || 'Assembly_Project';
     const effectiveCount = Math.max(1, Number(boardsCount) || 1);
@@ -543,31 +632,8 @@ function writeAssemblyPickListSpreadsheet(filePath, boardName, boardsCount, anal
       ]);
     }
 
-    const ws = XLSX.utils.aoa_to_sheet(data);
-    ws['!cols'] = [
-      { wch: 8 },
-      { wch: 22 },
-      { wch: 14 },
-      { wch: 28 },
-      { wch: 18 },
-      { wch: 20 },
-      { wch: 18 },
-      { wch: 26 },
-      { wch: 12 },
-      { wch: 18 },
-      { wch: 20 },
-      { wch: 22 },
-      { wch: 16 }
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Assembly Pick List');
-
-    const ext = path.extname(filePath).toLowerCase();
-    const bookType = ext === '.csv' ? 'csv' : 'xlsx';
-
-    XLSX.writeFile(wb, filePath, { bookType });
-    return { ok: true, path: filePath };
+    const colWidths = [8, 22, 14, 28, 18, 20, 18, 26, 12, 18, 20, 22, 16];
+    return await writeWorkbook(filePath, 'Assembly Pick List', data, colWidths);
   } catch (err) {
     return { ok: false, error: `Failed to write assembly pick list: ${err.message}` };
   }

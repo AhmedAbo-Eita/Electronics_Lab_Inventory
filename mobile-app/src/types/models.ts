@@ -91,6 +91,8 @@ export interface SavedBomProject {
 export interface MySqlSyncConfig {
   enabled: boolean;
   bridgeUrl: string;
+  /** Secret Bearer pairing token configured in the Desktop or Standalone Sync Bridge. */
+  bridgeToken: string;
   host: string;
   port: number;
   database: string;

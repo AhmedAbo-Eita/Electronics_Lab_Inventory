@@ -1343,15 +1343,19 @@ function populateInspectorForComponent(comp) {
 
   const fDs = document.getElementById('foundedDatasheetLabel');
   if (fDs) {
+    fDs.textContent = '';
     if (comp.datasheetUrl) {
-      fDs.innerHTML = `<a href="javascript:void(0)" class="datasheet-link-active" title="${comp.datasheetUrl}">Open Datasheet</a>`;
-      const linkEl = fDs.querySelector('a');
-      if (linkEl) {
-        linkEl.onclick = (e) => {
-          e.preventDefault();
-          window.electronAPI.openExternalUrl(comp.datasheetUrl);
-        };
-      }
+      // Security: construct anchor via DOM APIs instead of innerHTML so untrusted URLs cannot inject HTML
+      const linkEl = document.createElement('a');
+      linkEl.href = '#';
+      linkEl.className = 'datasheet-link-active';
+      linkEl.title = comp.datasheetUrl;
+      linkEl.textContent = 'Open Datasheet';
+      linkEl.addEventListener('click', (e) => {
+        e.preventDefault();
+        window.electronAPI.openExternalUrl(comp.datasheetUrl);
+      });
+      fDs.appendChild(linkEl);
     } else {
       fDs.textContent = '-';
     }
@@ -2527,7 +2531,8 @@ async function loadAndRenderSavedBoms() {
 
   const res = await window.electronAPI.listSavedBoms();
   if (!res.ok) {
-    container.innerHTML = `<div style="padding: 24px; text-align: center; color: #EA4335;">Failed to load saved projects: ${res.error || 'Unknown error'}</div>`;
+    // Security: escape error text to prevent HTML injection in modal status message
+    container.innerHTML = `<div style="padding: 24px; text-align: center; color: #EA4335;">Failed to load saved projects: ${escapeHtml(res.error || 'Unknown error')}</div>`;
     return;
   }
 
@@ -2716,10 +2721,31 @@ async function refreshDatabaseStatus() {
 
     if (modalLastSync) modalLastSync.textContent = `Last sync: ${status.lastSyncTime || 'Never'}`;
     const bridgeEl = document.getElementById('modalBridgeUrlText');
+    const bridgeToggle = document.getElementById('syncBridgeEnableToggle');
+    const bridgeTokenInput = document.getElementById('modalBridgeTokenInput');
+    const bridgeTokenRow = document.getElementById('modalBridgeTokenRow');
     if (bridgeEl && status.bridge) {
-      bridgeEl.textContent = status.bridge.running
-        ? (status.bridge.urls && status.bridge.urls.length > 0 ? status.bridge.urls.join('  |  ') : status.bridge.primaryUrl)
-        : `Unavailable (${status.bridge.error || 'stopped'})`;
+      if (status.bridge.running) {
+        bridgeEl.textContent = status.bridge.urls && status.bridge.urls.length > 0
+          ? status.bridge.urls.join('  |  ')
+          : status.bridge.primaryUrl;
+      } else if (status.bridge.error) {
+        bridgeEl.textContent = `Unavailable (${status.bridge.error})`;
+      } else {
+        bridgeEl.textContent = 'Disabled (Opt-in)';
+      }
+    }
+    if (bridgeToggle && status.bridge) {
+      bridgeToggle.checked = Boolean(status.bridge.enabled);
+    }
+    if (bridgeTokenRow && bridgeTokenInput && status.bridge) {
+      if (status.bridge.token) {
+        bridgeTokenRow.classList.remove('hidden');
+        bridgeTokenInput.value = status.bridge.token;
+      } else {
+        bridgeTokenRow.classList.add('hidden');
+        bridgeTokenInput.value = '';
+      }
     }
 
     if (!status.enabled) {
@@ -3418,10 +3444,10 @@ async function onChangePasswordSubmit(e) {
     return;
   }
 
-  if (!newPassword || newPassword.length < 4) {
+  if (!newPassword || newPassword.length < 8) {
     if (fb) {
       fb.className = 'simple-feedback-box feedback-error';
-      fb.textContent = 'New password must be at least 4 characters long.';
+      fb.textContent = 'New password must be at least 8 characters long.';
     }
     if (newPassInput) newPassInput.focus();
     return;
@@ -4483,6 +4509,63 @@ window.addEventListener('DOMContentLoaded', async () => {
   if (saveDbBtn) saveDbBtn.addEventListener('click', onSaveDatabaseSettings);
   const syncDbBtn = document.getElementById('dbSyncBtn');
   if (syncDbBtn) syncDbBtn.addEventListener('click', syncDatabaseWithUI);
+
+  // Opt-in Mobile Sync Bridge controls (admin / DB manager only)
+  const syncBridgeToggle = document.getElementById('syncBridgeEnableToggle');
+  if (syncBridgeToggle) {
+    syncBridgeToggle.addEventListener('change', async (e) => {
+      if (!window.electronAPI || !window.electronAPI.setSyncBridgeEnabled) return;
+      const desired = Boolean(e.target.checked);
+      const res = await window.electronAPI.setSyncBridgeEnabled(desired);
+      if (!res || !res.ok) {
+        e.target.checked = !desired;
+        showToast((res && res.error) || 'Could not update Sync Bridge state.');
+        return;
+      }
+      showToast(`Mobile Sync Bridge: ${desired ? 'Enabled (token required)' : 'Disabled'}`);
+      refreshDatabaseStatus();
+    });
+  }
+  const toggleBridgeTokenBtn = document.getElementById('toggleBridgeTokenBtn');
+  if (toggleBridgeTokenBtn) {
+    toggleBridgeTokenBtn.addEventListener('click', () => {
+      const tokenInput = document.getElementById('modalBridgeTokenInput');
+      if (!tokenInput) return;
+      const isHidden = tokenInput.type === 'password';
+      tokenInput.type = isHidden ? 'text' : 'password';
+      toggleBridgeTokenBtn.textContent = isHidden ? 'Hide' : 'Show';
+    });
+  }
+  const copyBridgeTokenBtn = document.getElementById('copyBridgeTokenBtn');
+  if (copyBridgeTokenBtn) {
+    copyBridgeTokenBtn.addEventListener('click', async () => {
+      const tokenInput = document.getElementById('modalBridgeTokenInput');
+      if (!tokenInput || !tokenInput.value) return;
+      try {
+        await navigator.clipboard.writeText(tokenInput.value);
+        showToast('Sync Bridge pairing token copied.');
+      } catch {
+        tokenInput.select();
+        showToast('Select and copy the pairing token manually.');
+      }
+    });
+  }
+  const rotateBridgeTokenBtn = document.getElementById('rotateBridgeTokenBtn');
+  if (rotateBridgeTokenBtn) {
+    rotateBridgeTokenBtn.addEventListener('click', async () => {
+      if (!window.electronAPI || !window.electronAPI.rotateBridgeToken) return;
+      const res = await window.electronAPI.rotateBridgeToken();
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Could not rotate pairing token.');
+        return;
+      }
+      const tokenInput = document.getElementById('modalBridgeTokenInput');
+      if (tokenInput && res.token) {
+        tokenInput.value = res.token;
+      }
+      showToast('New Sync Bridge token generated. Update paired mobile devices.');
+    });
+  }
 
   // About & Software Updates Listeners
   const checkUpdatesBtn = document.getElementById('checkForUpdatesBtn');

@@ -115,9 +115,29 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   /**
    * Retrieves current MySQL connectivity and sync status.
+   * @returns {Promise<Object>}
    */
   getMySQLStatus: () => ipcRenderer.invoke('mysql:get-status'),
+
+  /**
+   * Retrieves Mobile Sync Bridge status, URLs, and (for admins/DB managers only)
+   * the pairing bearer token.
+   * @returns {Promise<Object>}
+   */
   getBridgeInfo: () => ipcRenderer.invoke('bridge:get-info'),
+
+  /**
+   * Enables or disables the LAN Mobile Sync Bridge HTTP server (admin/DB manager only).
+   * @param {boolean} enabled
+   * @returns {Promise<{ ok: boolean, bridge?: Object, error?: string }>}
+   */
+  setSyncBridgeEnabled: (enabled) => ipcRenderer.invoke('bridge:set-enabled', Boolean(enabled)),
+
+  /**
+   * Rotates the Mobile Sync Bridge bearer token, invalidating prior tokens (admin/DB manager only).
+   * @returns {Promise<{ ok: boolean, token?: string, bridge?: Object, error?: string }>}
+   */
+  rotateBridgeToken: () => ipcRenderer.invoke('bridge:rotate-token'),
 
   /**
    * Loads saved MySQL connection config.
@@ -181,8 +201,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   /**
    * Gets currently authenticated session user.
+   * @returns {Promise<Object | null>}
    */
   getCurrentUser: () => ipcRenderer.invoke('auth:get-current-user'),
+
+  /**
+   * Ends the authenticated session in the main process and clears auto-login.
+   * @returns {Promise<{ ok: boolean }>}
+   */
+  logoutUser: () => ipcRenderer.invoke('auth:logout'),
 
   /**
    * Updates user email address.

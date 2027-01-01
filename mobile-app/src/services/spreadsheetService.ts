@@ -68,11 +68,24 @@ function resolveInventoryColumns(headers: unknown[]) {
   return mapping;
 }
 
+/** Maximum allowed spreadsheet upload size (15 MB) to avoid memory exhaustion. */
+const MAX_SPREADSHEET_BYTES = 15 * 1024 * 1024;
+
+/**
+ * Neutralizes spreadsheet formula injection on exported string values that
+ * begin with formula-trigger characters (`=`, `+`, `-`, `@`, tab, CR).
+ */
+function sanitizeExportCell<T>(value: T): T | string {
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
 async function pickSpreadsheetWorkbook(): Promise<{ canceled: boolean; wb?: XLSX.WorkBook; fileName?: string; error?: string }> {
   const res = await DocumentPicker.getDocumentAsync({
     type: [
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/vnd.ms-excel',
       'text/csv',
       'text/comma-separated-values',
       '*/*',
@@ -85,9 +98,26 @@ async function pickSpreadsheetWorkbook(): Promise<{ canceled: boolean; wb?: XLSX
   }
 
   const asset = res.assets[0];
+  const lowerName = String(asset.name || '').toLowerCase();
+  if (lowerName.endsWith('.xls') && !lowerName.endsWith('.xlsx')) {
+    return {
+      canceled: false,
+      error: 'Legacy binary .xls files are blocked for security. Please re-save as .xlsx or .csv.',
+    };
+  }
+  if (typeof asset.size === 'number' && asset.size > MAX_SPREADSHEET_BYTES) {
+    return {
+      canceled: false,
+      error: 'Spreadsheet exceeds the 15 MB safety limit.',
+    };
+  }
+
   try {
     const file = new File(asset.uri);
     const bytes = await file.bytes();
+    if (bytes.byteLength > MAX_SPREADSHEET_BYTES) {
+      return { canceled: false, error: 'Spreadsheet exceeds the 15 MB safety limit.' };
+    }
     const wb = XLSX.read(bytes, { type: 'array', cellDates: true });
     return { canceled: false, wb, fileName: asset.name };
   } catch (err: any) {
@@ -220,18 +250,18 @@ export async function exportInventoryWorkbook(components: InventoryComponent[]):
   const rows = [
     ['Manufacturer Part Number', 'Quantity', 'Type', 'Value', 'Footprint', 'Lab Location', 'Customer Code', 'Min Stock', 'Unit Price ($)', 'Datasheet URL', 'Supplier PN', 'Supplier'],
     ...components.map((c) => [
-      c.mpn,
+      sanitizeExportCell(c.mpn),
       c.quantity,
-      c.type,
-      c.value,
-      c.footprint,
-      c.location,
-      c.customerCode,
+      sanitizeExportCell(c.type),
+      sanitizeExportCell(c.value),
+      sanitizeExportCell(c.footprint),
+      sanitizeExportCell(c.location),
+      sanitizeExportCell(c.customerCode),
       c.minStock,
       c.unitPrice,
-      c.datasheetUrl,
-      c.supplierPartNo,
-      c.supplier,
+      sanitizeExportCell(c.datasheetUrl),
+      sanitizeExportCell(c.supplierPartNo),
+      sanitizeExportCell(c.supplier),
     ]),
   ];
   const wb = XLSX.utils.book_new();
@@ -273,17 +303,17 @@ export async function exportBomReportWorkbook(
   const rows = [
     ['MPN', 'Type', 'Value', 'Footprint', 'Designator / Code', 'Qty / Board', 'Total Required', 'In Stock', 'Shortage', 'Lab Location', 'Status'],
     ...analysis.map((a) => [
-      a.bomComponent.mpn,
-      a.bomComponent.type,
-      a.bomComponent.value,
-      a.bomComponent.footprint,
-      a.bomComponent.customerCode,
+      sanitizeExportCell(a.bomComponent.mpn),
+      sanitizeExportCell(a.bomComponent.type),
+      sanitizeExportCell(a.bomComponent.value),
+      sanitizeExportCell(a.bomComponent.footprint),
+      sanitizeExportCell(a.bomComponent.customerCode),
       a.bomComponent.quantity,
       a.totalRequired,
       a.availableInLab,
       a.shortage,
-      a.labLocation,
-      a.statusText,
+      sanitizeExportCell(a.labLocation),
+      sanitizeExportCell(a.statusText),
     ]),
   ];
   const wb = XLSX.utils.book_new();
@@ -301,14 +331,14 @@ export async function exportAssemblyPickListWorkbook(
   const rows = [
     ['Pick Status', 'MPN', 'Designator / RefDes', 'Qty / Board', `Total Pick (${boardsCount} Boards)`, 'Lab Location', 'Value', 'Footprint'],
     ...analysis.map((a) => [
-      a.statusText === 'READY' ? 'PICK READY' : a.statusText,
-      a.bomComponent.mpn,
-      a.bomComponent.customerCode,
+      sanitizeExportCell(a.statusText === 'READY' ? 'PICK READY' : a.statusText),
+      sanitizeExportCell(a.bomComponent.mpn),
+      sanitizeExportCell(a.bomComponent.customerCode),
       a.bomComponent.quantity,
       a.totalRequired,
-      a.labLocation,
-      a.bomComponent.value,
-      a.bomComponent.footprint,
+      sanitizeExportCell(a.labLocation),
+      sanitizeExportCell(a.bomComponent.value),
+      sanitizeExportCell(a.bomComponent.footprint),
     ]),
   ];
   const wb = XLSX.utils.book_new();

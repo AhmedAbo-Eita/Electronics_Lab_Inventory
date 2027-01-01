@@ -172,7 +172,7 @@
               <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
               <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
             </svg>
-            <input type="password" id="regPasswordInput" placeholder="At least 4 characters" autocomplete="new-password" required />
+            <input type="password" id="regPasswordInput" placeholder="At least 8 characters" autocomplete="new-password" required />
             <button type="button" class="password-toggle-btn" id="toggleRegPasswordBtn" title="Show or hide password" aria-label="Toggle password visibility">
               <svg class="eye-open" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
               <svg class="eye-closed hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
@@ -986,7 +986,7 @@
                   <div class="field-group">
                     <label for="changePassNewInput">New Password</label>
                     <div class="simple-pass-input-wrapper">
-                      <input type="password" id="changePassNewInput" placeholder="At least 4 characters" autocomplete="new-password" required />
+                      <input type="password" id="changePassNewInput" placeholder="At least 8 characters" autocomplete="new-password" required />
                       <button type="button" class="simple-pass-toggle-btn" id="togglePassNewBtn" aria-label="Show password" title="Show password">
                         <svg class="pass-toggle-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                       </button>
@@ -1130,10 +1130,24 @@
               </div>
             </div>
 
-            <!-- External Access Info -->
+            <!-- External Access Info & Opt-in Mobile Sync Bridge Security -->
             <div class="simple-section">
               <h4 class="simple-section-title" style="font-size: 13px;">Mobile App Sync Bridge &amp; External SQL Access</h4>
-              <p class="simple-section-desc"><strong>Mobile Sync Bridge:</strong> <code id="modalBridgeUrlText">Starting...</code></p>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px;">
+                <span class="simple-section-desc" style="margin: 0;"><strong>Enable LAN Sync Bridge (port 47820)</strong> — requires pairing token</span>
+                <label class="modern-switch" title="Enable or disable the token-authenticated Mobile Sync Bridge HTTP server">
+                  <input type="checkbox" id="syncBridgeEnableToggle" />
+                  <span class="modern-switch-slider"></span>
+                </label>
+              </div>
+              <p class="simple-section-desc"><strong>Mobile Sync Bridge URL:</strong> <code id="modalBridgeUrlText">Disabled (Opt-in)</code></p>
+              <div id="modalBridgeTokenRow" class="hidden" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px;">
+                <span class="simple-section-desc" style="margin: 0;"><strong>Pairing Token:</strong></span>
+                <input type="password" id="modalBridgeTokenInput" readonly style="flex: 1; min-width: 180px; font-family: monospace; font-size: 11px; padding: 4px 8px;" aria-label="Sync Bridge Pairing Token" />
+                <button id="toggleBridgeTokenBtn" class="btn-outlined btn-sm ripple-btn" type="button">Show</button>
+                <button id="copyBridgeTokenBtn" class="btn-outlined btn-sm ripple-btn" type="button">Copy</button>
+                <button id="rotateBridgeTokenBtn" class="btn-outlined btn-sm ripple-btn" type="button" title="Generate a new token and revoke the previous one">Rotate Token</button>
+              </div>
               <p class="simple-section-desc"><strong>Local Database:</strong> Open DBeaver &rarr; SQLite &rarr; select <code>data/lab_inventory.db</code>.</p>
               <p class="simple-section-desc"><strong>Remote Database:</strong> Connect via MySQL to the host and database specified above.</p>
             </div>

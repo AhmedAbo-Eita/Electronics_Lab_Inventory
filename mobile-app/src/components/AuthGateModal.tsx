@@ -69,6 +69,12 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
           triggerShake();
         }
       } else {
+        if (password.length < authService.MIN_PASSWORD_LENGTH) {
+          setFeedback(`Password must be at least ${authService.MIN_PASSWORD_LENGTH} characters long.`);
+          triggerShake();
+          setLoading(false);
+          return;
+        }
         if (password !== confirmPassword) {
           setFeedback('Passwords do not match.');
           triggerShake();
@@ -201,7 +207,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
                   onFocus={() => setFocused('password')}
                   onBlur={() => setFocused(null)}
                   secureTextEntry={!showPass}
-                  placeholder="••••••••"
+                  placeholder={mode === 'register' ? `At least ${authService.MIN_PASSWORD_LENGTH} characters` : '••••••••'}
                   placeholderTextColor={palette.textMuted}
                   style={[styles.input, { color: palette.textPrimary }]}
                 />

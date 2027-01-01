@@ -37,9 +37,11 @@ A modern, high-performance desktop application for managing electronics laborato
 
 ### 4. User Authentication & Role-Based Access Control (RBAC)
 - **Local & Cloud User Accounts**:
-  - Secure credential storage using `scrypt` hashing with random cryptographically secure salts.
-  - Built-in `admin` account with initial seed credentials.
-  - User registration, password changes, and email management.
+  - Secure credential storage using `scrypt` hashing with random 16-byte salts and `crypto.timingSafeEqual` verification.
+  - Minimum 8-character password policy for registration and password changes, plus in-memory brute-force rate limiting (5 failures -> 5-minute lockout).
+  - Generic login errors to prevent account enumeration.
+  - Initial `admin` seed runs **only** on first launch; existing admin passwords are never reset on startup. Change the default password immediately in **Settings -> Account**.
+  - Full backend logout (`auth:logout` via `preload.js`) and fail-closed IPC authorization on all mutating, sync, admin, and audit endpoints.
 - **Granular Permissions**:
   - Roles: `admin` and `user`.
   - Toggleable permissions: `canDeleteAll`, `canModifyInventory`, and `canManageDatabase`.
@@ -55,10 +57,14 @@ A modern, high-performance desktop application for managing electronics laborato
 ### 6. Dual Database Architecture: Local SQLite + Remote MySQL
 - **Offline-First SQLite**: Uses `sql.js` (WebAssembly SQLite) storing data in `data/lab_inventory.db`. Zero setup or external server required.
 - **Remote Cloud MySQL**:
-  - Optional real-time sync with remote MySQL servers.
+  - Optional real-time sync with remote MySQL servers (passwords encrypted at rest via Electron `safeStorage` / Windows DPAPI; `multipleStatements` disabled; optional verified TLS via `ssl: true`).
   - Three synchronization modes: **Merge** (smart bidirectional merge), **Push** (overwrite cloud), and **Pull** (overwrite local).
   - Bidirectional sync covers components, user accounts, saved BOM projects, and audit history.
   - Fast batch execution over WAN connections with connection pooling and schema caching.
+- **Opt-In Mobile Sync Bridge (port 47820)**:
+  - Disabled by default; enable in **Settings -> Database** when pairing the mobile companion app.
+  - Protected with a 256-bit Bearer / `X-Bridge-Token` secret (viewable/copyable/rotatable by admins & DB managers only), no wildcard CORS, no password hash exposure, and strict SSRF protections.
+  - See [SECURITY.md](SECURITY.md) for the full security architecture and hardening details.
 
 ### 7. Modern Settings & Theme Customization
 - **Multi-Tab Settings Dialog**:
@@ -108,16 +114,21 @@ Electronics_Lab_Inventory/
 │   │   ├── auditLogger.js       # Activity audit logging and cloud push dispatch
 │   │   ├── sqliteDatabase.js    # SQLite3 WebAssembly engine (components, users, boms, history)
 │   │   ├── mysqlClient.js       # MySQL connection pool, batch synchronization, and schema migrations
-│   │   ├── spreadsheetHelper.js # Excel (.xlsx, .xls) and CSV parsing / generation (SheetJS)
-│   │   ├── ipcHandlers.js       # Inter-Process Communication handlers between main & renderer
-│   │   └── preload.js           # Secure contextBridge API definition (window.electronAPI)
+│   │   ├── spreadsheetHelper.js # Excel (.xlsx) and CSV parsing / generation (ExcelJS)
+│   │   ├── syncBridgeServer.js  # Opt-in, token-authenticated Mobile Sync Bridge HTTP server
+│   │   ├── standaloneSyncServer.js # Headless standalone Sync Bridge entrypoint
+│   │   ├── updaterService.js    # Allowlisted GitHub release updater with SHA-256 hashing
+│   │   ├── appSettings.js       # Persistent settings & safeStorage secret encryption
+│   │   ├── ipcHandlers.js       # Fail-closed IPC handlers between main & renderer
+│   │   └── preload.js           # Secure sandboxed contextBridge API (window.electronAPI)
 │   │
-│   └── frontend/                # Chromium Renderer Process (UI)
-│       ├── index.html           # Main semantic HTML structure, dialogs, and modals
+│   └── frontend/                # Sandboxed Chromium Renderer Process (UI)
+│       ├── index.html           # Main semantic HTML structure, strict CSP, dialogs, and modals
 │       ├── styles.css           # Material 3 design tokens, responsive layout, dark/light themes
 │       ├── authController.js    # Client-side authentication controller, login modal, session state
 │       └── renderer.js          # Core UI logic, table rendering, BOM analyzer, settings tabs
-├── package.json                 # Project manifest and build scripts
+├── SECURITY.md                  # Threat model & security controls documentation
+├── package.json                 # Project manifest, build scripts, and security overrides
 └── README.md
 ```
 

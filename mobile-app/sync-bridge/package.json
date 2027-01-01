@@ -1,6 +1,6 @@
 {
   "name": "lab-inventory-sync-bridge",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Standalone MySQL Sync Bridge & Gemini AI Label Proxy for Lab Inventory Mobile App",
   "main": "server.js",
   "scripts": {
@@ -8,6 +8,6 @@
     "bridge": "node server.js"
   },
   "dependencies": {
-    "mysql2": "^3.11.5"
+    "mysql2": "^3.25.0"
   }
 }

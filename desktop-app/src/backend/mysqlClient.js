@@ -8,11 +8,31 @@
 
 const fs = require('fs');
 const path = require('path');
-const { app } = require('electron');
 const mysql = require('mysql2/promise');
+const appSettings = require('./appSettings');
 
-// File path for saving MySQL connection configuration
+/**
+ * Lazily resolves Electron's `app` module so headless scripts (like
+ * `standaloneSyncServer.js`) can reuse this client without Electron.
+ *
+ * @returns {Electron.App | null}
+ */
+function getElectronApp() {
+  try {
+    const electron = require('electron');
+    return electron && electron.app ? electron.app : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the writable filesystem path for `mysql_config.json`.
+ *
+ * @returns {string} Absolute path to `mysql_config.json`.
+ */
 function getConfigPath() {
+  const app = getElectronApp();
   let baseDir;
   if (app && app.isPackaged) {
     if (process.env.PORTABLE_EXECUTABLE_DIR) {
@@ -31,7 +51,7 @@ function getConfigPath() {
     try {
       fs.mkdirSync(dataDir, { recursive: true });
     } catch {
-      // Fallback to userData if baseDir not writable
+      // Fallback to userData if baseDir is read-only
       if (app && typeof app.getPath === 'function') {
         return path.join(app.getPath('userData'), 'mysql_config.json');
       }
@@ -48,7 +68,8 @@ const DEFAULT_CONFIG = {
   user: 'root',
   password: '',
   database: 'lab_inventory_db',
-  connectTimeout: 4000
+  connectTimeout: 4000,
+  ssl: false
 };
 
 let currentConfig = null;
@@ -56,7 +77,10 @@ let pool = null;
 let lastSyncTime = null;
 
 /**
- * Loads current MySQL configuration from disk.
+ * Loads current MySQL configuration from disk, transparently decrypting
+ * `passwordEncrypted` via Electron `safeStorage` (DPAPI) when present.
+ *
+ * @returns {Object} Active MySQL configuration with decrypted password in memory.
  */
 function loadConfig() {
   if (currentConfig) return currentConfig;
@@ -64,7 +88,15 @@ function loadConfig() {
   try {
     if (fs.existsSync(cfgPath)) {
       const data = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      currentConfig = { ...DEFAULT_CONFIG, ...data };
+      const resolvedPassword = data.passwordEncrypted
+        ? appSettings.decryptSecret(data.passwordEncrypted)
+        : (data.password || '');
+      currentConfig = {
+        ...DEFAULT_CONFIG,
+        ...data,
+        password: resolvedPassword
+      };
+      delete currentConfig.passwordEncrypted;
       return currentConfig;
     }
   } catch (err) {
@@ -75,13 +107,39 @@ function loadConfig() {
 }
 
 /**
- * Saves MySQL configuration to disk.
+ * Persists MySQL configuration to disk and resets the connection pool.
+ * When Electron `safeStorage` is available, the password is encrypted at rest
+ * under `passwordEncrypted` (`safe:<base64>`) and omitted in plaintext.
+ *
+ * @param {Object} newConfig Partial or complete MySQL config fields.
+ * @returns {Object} Updated in-memory MySQL configuration.
  */
 function saveConfig(newConfig) {
-  currentConfig = { ...DEFAULT_CONFIG, ...newConfig };
+  currentConfig = {
+    ...DEFAULT_CONFIG,
+    ...newConfig,
+    ssl: Boolean(newConfig && newConfig.ssl)
+  };
+  delete currentConfig.passwordEncrypted;
+
   const cfgPath = getConfigPath();
+  const toPersist = { ...currentConfig };
+
+  if (toPersist.password) {
+    const protectedVal = appSettings.encryptSecret(toPersist.password);
+    if (protectedVal.startsWith('safe:')) {
+      // Store only the DPAPI-encrypted secret on disk when encryption is available
+      toPersist.passwordEncrypted = protectedVal;
+      delete toPersist.password;
+    } else {
+      console.warn('[MySQLClient] safeStorage unavailable; saving password without OS encryption.');
+    }
+  } else {
+    delete toPersist.passwordEncrypted;
+  }
+
   try {
-    fs.writeFileSync(cfgPath, JSON.stringify(currentConfig, null, 2), 'utf8');
+    fs.writeFileSync(cfgPath, JSON.stringify(toPersist, null, 2), 'utf8');
   } catch (err) {
     console.error('Failed to save mysql_config.json:', err.message);
   }
@@ -103,36 +161,45 @@ function resetPool() {
 }
 
 /**
+ * Builds hardened mysql2 pool options.
+ * Security notes:
+ *   - `multipleStatements` is intentionally kept false to limit SQL injection impact.
+ *   - When `cfg.ssl` is enabled, certificate verification (`rejectUnauthorized: true`) is enforced.
+ *
+ * @param {Object} cfg Connection configuration object.
+ * @returns {Object} Options compatible with `mysql.createPool`.
+ */
+function buildPoolOptions(cfg) {
+  const opts = {
+    host: cfg.host || 'localhost',
+    port: Number(cfg.port) || 3306,
+    user: cfg.user || 'root',
+    password: cfg.password || '',
+    database: cfg.database || 'lab_inventory_db',
+    connectTimeout: Number(cfg.connectTimeout) || 5000,
+    waitForConnections: true,
+    connectionLimit: 4,
+    multipleStatements: false
+  };
+  if (cfg.ssl) {
+    opts.ssl = { rejectUnauthorized: true };
+  }
+  return opts;
+}
+
+/**
  * Gets or creates the MySQL connection pool.
+ *
+ * @param {Object | null} [customConfig=null] Optional ephemeral config for testing.
+ * @returns {import('mysql2/promise').Pool}
  */
 function getPool(customConfig = null) {
   if (customConfig) {
-    return mysql.createPool({
-      host: customConfig.host || 'localhost',
-      port: Number(customConfig.port) || 3306,
-      user: customConfig.user || 'root',
-      password: customConfig.password || '',
-      database: customConfig.database || 'lab_inventory_db',
-      connectTimeout: customConfig.connectTimeout || 5000,
-      waitForConnections: true,
-      connectionLimit: 4,
-      multipleStatements: true
-    });
+    return mysql.createPool(buildPoolOptions(customConfig));
   }
 
   if (!pool) {
-    const cfg = loadConfig();
-    pool = mysql.createPool({
-      host: cfg.host,
-      port: Number(cfg.port) || 3306,
-      user: cfg.user,
-      password: cfg.password,
-      database: cfg.database,
-      connectTimeout: cfg.connectTimeout || 5000,
-      waitForConnections: true,
-      connectionLimit: 4,
-      multipleStatements: true
-    });
+    pool = mysql.createPool(buildPoolOptions(loadConfig()));
   }
   return pool;
 }

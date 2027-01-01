@@ -15,6 +15,80 @@ const appSettings = require('./appSettings');
 
 let currentSessionUser = null;
 
+const MIN_PASSWORD_LENGTH = 8;
+const RATE_LIMIT_MAX_ATTEMPTS = 5;
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const RATE_LIMIT_LOCKOUT_MS = 5 * 60 * 1000; // 5 minutes
+const GENERIC_LOGIN_ERROR = 'Invalid username/email or password.';
+
+/** @type {Map<string, { count: number, firstAttemptAt: number, lockedUntil: number }>} */
+const loginAttemptMap = new Map();
+
+/**
+ * Checks whether a login identifier (e.g. `local:alice` or `bridge:<ip>:alice`)
+ * is currently locked out after repeated failed authentication attempts.
+ *
+ * @param {string} key Rate-limit bucket key.
+ * @returns {{ allowed: boolean, retryAfterSeconds?: number }}
+ */
+function checkRateLimit(key) {
+  const now = Date.now();
+  const entry = loginAttemptMap.get(key);
+  if (!entry) return { allowed: true };
+
+  if (entry.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000))
+    };
+  }
+
+  // Expired window or expired lockout -> clear bucket
+  if (now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS || entry.lockedUntil > 0) {
+    loginAttemptMap.delete(key);
+  }
+  return { allowed: true };
+}
+
+/**
+ * Records a failed login attempt for the given rate-limit key and locks the
+ * bucket once `RATE_LIMIT_MAX_ATTEMPTS` is reached inside the rolling window.
+ *
+ * @param {string} key Rate-limit bucket key.
+ */
+function recordFailedLogin(key) {
+  const now = Date.now();
+
+  // Opportunistic cleanup to keep memory bounded
+  if (loginAttemptMap.size > 500) {
+    for (const [k, v] of loginAttemptMap.entries()) {
+      if (v.lockedUntil <= now && now - v.firstAttemptAt > RATE_LIMIT_WINDOW_MS) {
+        loginAttemptMap.delete(k);
+      }
+    }
+  }
+
+  const entry = loginAttemptMap.get(key);
+  if (!entry || now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS) {
+    loginAttemptMap.set(key, { count: 1, firstAttemptAt: now, lockedUntil: 0 });
+    return;
+  }
+
+  entry.count += 1;
+  if (entry.count >= RATE_LIMIT_MAX_ATTEMPTS) {
+    entry.lockedUntil = now + RATE_LIMIT_LOCKOUT_MS;
+  }
+}
+
+/**
+ * Clears the failed-attempt counter for a key after a successful login.
+ *
+ * @param {string} key Rate-limit bucket key.
+ */
+function clearRateLimit(key) {
+  loginAttemptMap.delete(key);
+}
+
 /**
  * Hashes a plaintext password using a cryptographically secure random salt and scrypt.
  * @param {string} password
@@ -27,7 +101,8 @@ function hashPassword(password) {
 }
 
 /**
- * Verifies a plaintext password against a stored `<salt>:<hash>` string.
+ * Verifies a plaintext password against a stored `<salt>:<hash>` string using
+ * constant-time comparison to resist timing side-channel attacks.
  * @param {string} candidatePassword
  * @param {string} storedHash
  * @returns {boolean}
@@ -40,6 +115,7 @@ function verifyPassword(candidatePassword, storedHash) {
     const [salt, key] = storedHash.split(':');
     const keyBuffer = Buffer.from(key, 'hex');
     const derivedKey = crypto.scryptSync(String(candidatePassword), salt, 64);
+    if (keyBuffer.length !== derivedKey.length) return false;
     return crypto.timingSafeEqual(keyBuffer, derivedKey);
   } catch (err) {
     console.error('Password verification error:', err.message);
@@ -75,8 +151,8 @@ async function registerUser({ username, email, password }) {
   if (!cleanEmail || !isValidEmail(cleanEmail)) {
     return { ok: false, error: 'Please enter a valid email address.' };
   }
-  if (!cleanPass || cleanPass.length < 4) {
-    return { ok: false, error: 'Password must be at least 4 characters long.' };
+  if (!cleanPass || cleanPass.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.` };
   }
 
   // Check uniqueness
@@ -163,6 +239,17 @@ async function loginUser({ username, password }) {
     return { ok: false, error: 'Please enter your password.' };
   }
 
+  // Brute-force protection: reject attempts while the bucket is locked out
+  const rateKey = `local:${cleanUser.toLowerCase()}`;
+  const limitStatus = checkRateLimit(rateKey);
+  if (!limitStatus.allowed) {
+    const mins = Math.ceil((limitStatus.retryAfterSeconds || 60) / 60);
+    return {
+      ok: false,
+      error: `Too many failed login attempts. Please wait about ${mins} minute(s) and try again.`
+    };
+  }
+
   // Lookup by username or email
   let user = await sqliteDb.getUserByUsername(cleanUser);
   if (!user && cleanUser.includes('@')) {
@@ -190,15 +277,20 @@ async function loginUser({ username, password }) {
   }
 
   if (!user) {
-    return { ok: false, error: 'Account not found. Please check your username or register.' };
+    recordFailedLogin(rateKey);
+    // Generic message avoids revealing whether the account exists (account enumeration)
+    return { ok: false, error: GENERIC_LOGIN_ERROR };
   }
 
   const isMatch = verifyPassword(cleanPass, user.passwordHash);
   if (!isMatch) {
+    recordFailedLogin(rateKey);
     // Log failed attempt timestamp in database
     await sqliteDb.updateUserLoginFailure(user.username);
-    return { ok: false, error: 'Incorrect password. Failed attempt logged in database.' };
+    return { ok: false, error: GENERIC_LOGIN_ERROR };
   }
+
+  clearRateLimit(rateKey);
 
   // Preserve previous login timestamps to display to user upon login
   const previousLastLogin = user.lastLogin;
@@ -285,7 +377,12 @@ function logoutUser() {
 }
 
 /**
- * Ensures the default Administrator account (admin / 1234) exists in the database.
+ * Ensures the root Administrator account (`admin`) exists in the database on
+ * first launch.
+ *
+ * Security fix: If `admin` already exists, this function NEVER resets or
+ * overwrites its password back to the initial seed value. It only preserves
+ * the root admin role and permission flags.
  */
 async function ensureAdminUser() {
   try {
@@ -301,13 +398,9 @@ async function ensureAdminUser() {
         canModifyInventory: 1,
         canManageDatabase: 1
       });
-      console.log('Seeded default administrator account (admin / 1234).');
+      console.warn('[Auth] Seeded initial administrator account (admin). Please change the default password immediately in Settings -> Account.');
     } else {
-      const isMatch = verifyPassword('1234', existing.passwordHash);
-      if (!isMatch) {
-        const passwordHash = hashPassword('1234');
-        await sqliteDb.updateUserPassword('admin', passwordHash);
-      }
+      // Preserve the user's chosen password; only enforce root admin permissions
       await sqliteDb.updateUserPermissions('admin', {
         role: 'admin',
         canDeleteAll: 1,
@@ -472,8 +565,8 @@ async function changeUserPassword({ username, currentPassword, newPassword }) {
   if (!cleanCurrentPass) {
     return { ok: false, error: 'Please enter your current password.' };
   }
-  if (!cleanNewPass || cleanNewPass.length < 4) {
-    return { ok: false, error: 'New password must be at least 4 characters long.' };
+  if (!cleanNewPass || cleanNewPass.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.` };
   }
   if (cleanCurrentPass === cleanNewPass) {
     return { ok: false, error: 'New password must be different from current password.' };
@@ -515,8 +608,12 @@ async function changeUserPassword({ username, currentPassword, newPassword }) {
 }
 
 module.exports = {
+  MIN_PASSWORD_LENGTH,
   hashPassword,
   verifyPassword,
+  checkRateLimit,
+  recordFailedLogin,
+  clearRateLimit,
   registerUser,
   loginUser,
   getCurrentUser,

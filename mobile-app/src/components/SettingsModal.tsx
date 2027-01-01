@@ -96,6 +96,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Database form
   const [dbEnabled, setDbEnabled] = useState(mysqlConfig.enabled);
   const [bridgeUrl, setBridgeUrl] = useState(mysqlConfig.bridgeUrl);
+  const [bridgeToken, setBridgeToken] = useState(mysqlConfig.bridgeToken || '');
+  const [showBridgeToken, setShowBridgeToken] = useState(false);
   const [dbHost, setDbHost] = useState(mysqlConfig.host);
   const [dbPort, setDbPort] = useState(String(mysqlConfig.port || 3306));
   const [dbName, setDbName] = useState(mysqlConfig.database);
@@ -118,6 +120,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setGeminiKey(preferences.geminiApiKey);
     setDbEnabled(mysqlConfig.enabled);
     setBridgeUrl(mysqlConfig.bridgeUrl);
+    setBridgeToken(mysqlConfig.bridgeToken || '');
+    setShowBridgeToken(false);
     setDbHost(mysqlConfig.host);
     setDbPort(String(mysqlConfig.port || 3306));
     setDbName(mysqlConfig.database);
@@ -161,6 +165,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const buildFormConfig = (): MySqlSyncConfig => ({
     enabled: dbEnabled,
     bridgeUrl: syncService.normalizeBridgeUrl(bridgeUrl),
+    bridgeToken: bridgeToken.trim(),
     host: dbHost.trim() || 'localhost',
     port: parseInt(dbPort, 10) || 3306,
     database: dbName.trim() || 'lab_inventory_db',
@@ -216,7 +221,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       canModifyInventory: key === 'canModifyInventory' ? val : target.canModifyInventory,
       canManageDatabase: key === 'canManageDatabase' ? val : target.canManageDatabase,
     };
-    await sqliteService.updateUserPermissions(targetUsername, nextPerms);
+    const res = await authService.updateUserPermissions(targetUsername, nextPerms);
+    if (!res.ok) {
+      onShowToast(res.error || 'Unauthorized.', 'error');
+      return;
+    }
     const refreshed = await sqliteService.getAllUsers(false);
     setAllUsers(refreshed);
     onShowToast(`Updated permissions for ${targetUsername}`, 'success');
@@ -342,7 +351,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <TextInput
                   value={newPassword}
                   onChangeText={setNewPassword}
-                  placeholder="New password (min 4 chars)"
+                  placeholder="New password (min 8 chars)"
                   placeholderTextColor={palette.textMuted}
                   secureTextEntry
                   style={[styles.input, { color: palette.textPrimary, borderColor: palette.borderMedium, backgroundColor: palette.inputBg }]}
@@ -471,6 +480,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   placeholderTextColor={palette.textMuted}
                   style={[styles.input, { color: palette.textPrimary, borderColor: palette.borderMedium, backgroundColor: palette.inputBg }]}
                 />
+                {syncService.isInsecureRemoteHttpUrl(bridgeUrl) && (
+                  <Text style={{ color: '#F59E0B', fontSize: 11, marginTop: 4 }}>
+                    Warning: Using unencrypted http:// to a remote host exposes your Bearer token in transit. Use https://.
+                  </Text>
+                )}
+
+                <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>Bridge Pairing Token (from Desktop Settings &rarr; Database)</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TextInput
+                    value={bridgeToken}
+                    onChangeText={setBridgeToken}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry={!showBridgeToken}
+                    placeholder="Paste Bearer token"
+                    placeholderTextColor={palette.textMuted}
+                    style={[styles.input, { flex: 1, color: palette.textPrimary, borderColor: palette.borderMedium, backgroundColor: palette.inputBg }]}
+                  />
+                  <TouchableOpacity
+                    onPress={() => setShowBridgeToken((v) => !v)}
+                    style={[styles.eyeBtn, { backgroundColor: palette.bgContainerHigh, borderColor: palette.borderSubtle }]}
+                  >
+                    {showBridgeToken ? (
+                      <EyeOffIcon size={15} color={palette.textSecondary} />
+                    ) : (
+                      <EyeIcon size={15} color={palette.textSecondary} />
+                    )}
+                  </TouchableOpacity>
+                </View>
 
                 <View style={{ flexDirection: 'row', gap: 8 }}>
                   <View style={{ flex: 2 }}>

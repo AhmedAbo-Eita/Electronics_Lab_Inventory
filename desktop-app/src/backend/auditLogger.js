@@ -54,8 +54,14 @@ function diffComponent(oldComp, newComp) {
 /**
  * Records an inventory change in the audit log.
  *
+ * Trust boundary note:
+ *   - IPC callers (`ipcHandlers.js`) MUST strip any renderer-supplied `username`
+ *     and pass the verified main-process session user from `authService`.
+ *   - Trusted backend callers may pass `params.username` explicitly; otherwise
+ *     it is resolved from `authService`.
+ *
  * @param {Object} params
- * @param {string} [params.username] Username override (defaults to current session user)
+ * @param {string} [params.username] Trusted backend username override (defaults to current session user)
  * @param {string} params.actionType 'ADD' | 'EDIT' | 'DELETE' | 'STOCK_STEP' | 'IMPORT' | 'CLEAR_ALL' | 'BOM_DEDUCT' | 'REVERT' | 'SAVE'
  * @param {string} [params.mpn] Component MPN or batch identifier
  * @param {string} params.changeDetails Human readable description

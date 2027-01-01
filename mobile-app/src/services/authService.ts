@@ -1,10 +1,40 @@
+/**
+ * ============================================================================
+ * Mobile Authentication, Preferences & RBAC Service (Hardened)
+ * ============================================================================
+ * Handles local SQLite authentication, optional Sync Bridge login/registration
+ * fallback, scrypt hashing (byte-for-byte compatible with Desktop), login rate
+ * limiting, and OS-keystore-backed secret preferences.
+ *
+ * Security controls:
+ *   - `geminiApiKey` is persisted in `secureStorage` (Android Keystore / iOS
+ *     Keychain), never in plaintext `AsyncStorage`. Legacy keys are migrated.
+ *   - Salts are generated exclusively from a CSPRNG (`globalThis.crypto` or
+ *     `expo-crypto`) with no `Math.random()` fallback.
+ *   - Minimum password length is 8 characters for registration and changes.
+ *   - Login is rate-limited (5 failures per 5 min -> 5-min lockout) and uses
+ *     generic errors to prevent account enumeration.
+ *   - Bridge auth calls attach `Authorization: Bearer <token>` and omit
+ *     `passwordHash` and `mysqlConfig` payloads.
+ *   - `updateUserPermissions` enforces admin authorization in the service layer.
+ */
+
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Crypto from 'expo-crypto';
 import * as scryptJs from 'scrypt-js';
 import * as sqliteService from '../database/sqliteService';
 import { AppPreferences, UserAccount } from '../types/models';
-import { loadMySqlConfig, normalizeBridgeUrl } from './syncService';
+import { deleteSecureItem, getSecureItem, setSecureItem } from './secureStorage';
+import { getBridgeAuthHeaders, loadMySqlConfig, normalizeBridgeUrl } from './syncService';
 
 const PREFS_STORAGE_KEY = 'lab_inv_app_prefs_v1';
+const SECURE_GEMINI_API_KEY = 'lab_inv_gemini_api_key';
+
+export const MIN_PASSWORD_LENGTH = 8;
+const RATE_LIMIT_MAX_ATTEMPTS = 5;
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const RATE_LIMIT_LOCKOUT_MS = 5 * 60 * 1000;
+const GENERIC_LOGIN_ERROR = 'Invalid username/email or password.';
 
 export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   theme: 'system',
@@ -15,6 +45,37 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
 };
 
 let currentSessionUser: UserAccount | null = null;
+const loginAttemptMap = new Map<string, { count: number; firstAttemptAt: number; lockedUntil: number }>();
+
+function checkRateLimit(key: string): { allowed: boolean; retryAfterSeconds?: number } {
+  const now = Date.now();
+  const entry = loginAttemptMap.get(key);
+  if (!entry) return { allowed: true };
+  if (entry.lockedUntil > now) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  if (now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS || entry.lockedUntil > 0) {
+    loginAttemptMap.delete(key);
+  }
+  return { allowed: true };
+}
+
+function recordFailedLogin(key: string): void {
+  const now = Date.now();
+  const entry = loginAttemptMap.get(key);
+  if (!entry || now - entry.firstAttemptAt > RATE_LIMIT_WINDOW_MS) {
+    loginAttemptMap.set(key, { count: 1, firstAttemptAt: now, lockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= RATE_LIMIT_MAX_ATTEMPTS) {
+    entry.lockedUntil = now + RATE_LIMIT_LOCKOUT_MS;
+  }
+}
+
+function clearRateLimit(key: string): void {
+  loginAttemptMap.delete(key);
+}
 
 function utf8ToBytes(str: string): Uint8Array {
   if (typeof TextEncoder !== 'undefined') {
@@ -36,21 +97,30 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
+/**
+ * Generates a cryptographically secure random hex salt using Web Crypto or
+ * `expo-crypto`. Throws rather than falling back to insecure `Math.random()`.
+ *
+ * @param byteCount Number of random bytes (default: 16).
+ */
 function generateSaltHex(byteCount = 16): string {
-  const arr = new Uint8Array(byteCount);
   if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    const arr = new Uint8Array(byteCount);
     globalThis.crypto.getRandomValues(arr);
-  } else {
-    for (let i = 0; i < byteCount; i++) {
-      arr[i] = Math.floor(Math.random() * 256);
-    }
+    return bytesToHex(arr);
   }
-  return bytesToHex(arr);
+  const expoBytes = Crypto.getRandomBytes(byteCount);
+  if (expoBytes && expoBytes.length === byteCount) {
+    return bytesToHex(expoBytes);
+  }
+  throw new Error('Cryptographically secure random generator is unavailable.');
 }
 
 /**
- * 100% byte-for-byte compatible with desktop-app/src/backend/authService.js
+ * Byte-for-byte compatible with `desktop-app/src/backend/authService.js`
  * (`crypto.scryptSync(String(password), saltHex, 64)` with N=16384, r=8, p=1).
+ *
+ * @param password Plaintext password.
  */
 export function hashPassword(password: string): string {
   const saltHex = generateSaltHex(16);
@@ -65,6 +135,13 @@ export function hashPassword(password: string): string {
   return `${saltHex}:${bytesToHex(derived)}`;
 }
 
+/**
+ * Verifies a plaintext password against a stored `<salt>:<hash>` string using
+ * constant-time XOR accumulation to resist timing attacks.
+ *
+ * @param candidatePassword Plaintext candidate.
+ * @param storedHash Stored `<salt>:<hash>` string.
+ */
 export function verifyPassword(candidatePassword: string, storedHash: string): boolean {
   try {
     if (!storedHash || typeof storedHash !== 'string' || !storedHash.includes(':')) {
@@ -95,25 +172,69 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim().toLowerCase());
 }
 
+/**
+ * Loads non-secret app preferences from `AsyncStorage` and `geminiApiKey` from
+ * `secureStorage`. Automatically migrates legacy plaintext API keys.
+ */
 export async function loadAppPreferences(): Promise<AppPreferences> {
   try {
     const raw = await AsyncStorage.getItem(PREFS_STORAGE_KEY);
+    let storedGeminiKey = (await getSecureItem(SECURE_GEMINI_API_KEY)) || '';
+
     if (raw) {
-      return { ...DEFAULT_APP_PREFERENCES, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw) as Partial<AppPreferences>;
+
+      // One-time migration: move legacy plaintext Gemini API key into SecureStore
+      if (!storedGeminiKey && parsed.geminiApiKey) {
+        storedGeminiKey = String(parsed.geminiApiKey);
+        await setSecureItem(SECURE_GEMINI_API_KEY, storedGeminiKey);
+        const scrubbed = { ...parsed };
+        delete scrubbed.geminiApiKey;
+        await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(scrubbed));
+      }
+
+      return { ...DEFAULT_APP_PREFERENCES, ...parsed, geminiApiKey: storedGeminiKey };
     }
+    return { ...DEFAULT_APP_PREFERENCES, geminiApiKey: storedGeminiKey };
   } catch {}
   return { ...DEFAULT_APP_PREFERENCES };
 }
 
+/**
+ * Persists app preferences, keeping `geminiApiKey` strictly in `secureStorage`.
+ *
+ * @param partial Partial preference updates.
+ */
 export async function saveAppPreferences(partial: Partial<AppPreferences>): Promise<AppPreferences> {
   const current = await loadAppPreferences();
   const next = { ...current, ...partial };
   try {
-    await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+    if (partial.geminiApiKey !== undefined) {
+      const cleanKey = String(partial.geminiApiKey || '').trim();
+      if (cleanKey) {
+        await setSecureItem(SECURE_GEMINI_API_KEY, cleanKey);
+      } else {
+        await deleteSecureItem(SECURE_GEMINI_API_KEY);
+      }
+      next.geminiApiKey = cleanKey;
+    }
+
+    // Never persist geminiApiKey in plaintext AsyncStorage
+    const nonSecret = {
+      theme: next.theme,
+      autoLogin: next.autoLogin,
+      autoLoginUsername: next.autoLoginUsername,
+      scannerMode: next.scannerMode,
+    };
+    await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(nonSecret));
   } catch {}
   return next;
 }
 
+/**
+ * Seeds the initial `admin` account on first run only; never resets an
+ * existing administrator password.
+ */
 export async function ensureAdminUser(): Promise<void> {
   const existing = await sqliteService.getUserByUsername('admin');
   if (!existing) {
@@ -138,6 +259,11 @@ export async function ensureAdminUser(): Promise<void> {
   }
 }
 
+/**
+ * Registers a new user locally and best-effort via the authenticated Sync Bridge.
+ * Enforces an 8-character password minimum and never sends `passwordHash` or
+ * `mysqlConfig` to the bridge.
+ */
 export async function registerUser(params: {
   username: string;
   email: string;
@@ -153,8 +279,8 @@ export async function registerUser(params: {
   if (!isValidEmail(cleanEmail)) {
     return { ok: false, error: 'Please enter a valid email address.' };
   }
-  if (cleanPass.length < 4) {
-    return { ok: false, error: 'Password must be at least 4 characters long.' };
+  if (cleanPass.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.` };
   }
 
   const existingUser = await sqliteService.getUserByUsername(cleanUser);
@@ -178,20 +304,19 @@ export async function registerUser(params: {
     canManageDatabase: isRootAdmin ? 1 : 0,
   });
 
-  // Best-effort push to remote Sync Bridge if enabled
+  // Best-effort remote registration via authenticated Sync Bridge (never sends passwordHash)
   try {
     const cfg = await loadMySqlConfig();
-    if (cfg.enabled) {
+    if (cfg.enabled && !isRootAdmin) {
       const baseUrl = normalizeBridgeUrl(cfg.bridgeUrl);
+      const headers = await getBridgeAuthHeaders(cfg.bridgeToken);
       await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           username: cleanUser,
           email: cleanEmail,
           password: cleanPass,
-          passwordHash,
-          mysqlConfig: cfg.host ? cfg : null,
         }),
       });
     }
@@ -211,6 +336,10 @@ export async function registerUser(params: {
   return { ok: true, user: currentSessionUser };
 }
 
+/**
+ * Authenticates against local SQLite (with rate limiting and generic errors)
+ * and falls back to the authenticated Sync Bridge if the account is missing locally.
+ */
 export async function loginUser(credentials: {
   username: string;
   password: string;
@@ -221,44 +350,54 @@ export async function loginUser(credentials: {
   if (!cleanUser) return { ok: false, error: 'Please enter your username or email.' };
   if (!cleanPass) return { ok: false, error: 'Please enter your password.' };
 
+  const rateKey = cleanUser.toLowerCase();
+  const limitStatus = checkRateLimit(rateKey);
+  if (!limitStatus.allowed) {
+    const mins = Math.ceil((limitStatus.retryAfterSeconds || 60) / 60);
+    return { ok: false, error: `Too many failed login attempts. Please wait about ${mins} minute(s).` };
+  }
+
   let user = await sqliteService.getUserByUsername(cleanUser);
   if (!user && cleanUser.includes('@')) {
     user = await sqliteService.getUserByEmail(cleanUser);
   }
 
-  // Remote fallback via Sync Bridge if local SQLite does not have account yet
+  // Remote fallback via authenticated Sync Bridge if local SQLite does not have account yet
   if (!user) {
     try {
       const cfg = await loadMySqlConfig();
       if (cfg.enabled) {
         const baseUrl = normalizeBridgeUrl(cfg.bridgeUrl);
+        const headers = await getBridgeAuthHeaders(cfg.bridgeToken);
         const resp = await fetch(`${baseUrl}/api/auth/login`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             username: cleanUser,
             password: cleanPass,
-            mysqlConfig: cfg.host ? cfg : null,
           }),
         });
         const data = await resp.json();
         if (resp.ok && data.ok && data.user) {
-          await sqliteService.saveUserFromRemote(data.user);
+          // Cache user locally with a fresh hash of the verified password
+          const verifiedHash = hashPassword(cleanPass);
+          await sqliteService.saveUserFromRemote({ ...data.user, passwordHash: verifiedHash });
           user = await sqliteService.getUserByUsername(data.user.username);
         }
       }
     } catch {}
   }
 
-  if (!user) {
-    return { ok: false, error: 'Account not found. Check your username or register.' };
+  if (!user || !verifyPassword(cleanPass, user.passwordHash)) {
+    recordFailedLogin(rateKey);
+    if (user) {
+      await sqliteService.updateUserLoginFailure(user.username);
+    }
+    // Generic error avoids revealing whether the account exists
+    return { ok: false, error: GENERIC_LOGIN_ERROR };
   }
 
-  if (!verifyPassword(cleanPass, user.passwordHash)) {
-    await sqliteService.updateUserLoginFailure(user.username);
-    return { ok: false, error: 'Incorrect password.' };
-  }
-
+  clearRateLimit(rateKey);
   const prevLastLogin = user.lastLogin;
   const prevLastFailed = user.lastFailedLogin;
   await sqliteService.updateUserLoginSuccess(user.username);
@@ -341,8 +480,8 @@ export async function changeUserPassword(params: {
   newPassword: string;
 }): Promise<{ ok: boolean; error?: string }> {
   if (!currentSessionUser) return { ok: false, error: 'Not signed in.' };
-  if (String(params.newPassword || '').length < 4) {
-    return { ok: false, error: 'New password must be at least 4 characters long.' };
+  if (String(params.newPassword || '').length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.` };
   }
   const user = await sqliteService.getUserByUsername(currentSessionUser.username);
   if (!user || !verifyPassword(params.currentPassword, user.passwordHash)) {
@@ -350,5 +489,26 @@ export async function changeUserPassword(params: {
   }
   const nextHash = hashPassword(params.newPassword);
   await sqliteService.updateUserPassword(user.username, nextHash);
+  return { ok: true };
+}
+
+/**
+ * Admin-gated permission update helper so UI components cannot bypass RBAC.
+ *
+ * @param targetUsername Account to update.
+ * @param perms Updated boolean flags.
+ */
+export async function updateUserPermissions(
+  targetUsername: string,
+  perms: { canDeleteAll: boolean; canModifyInventory: boolean; canManageDatabase: boolean }
+): Promise<{ ok: boolean; error?: string }> {
+  const isAdmin = Boolean(
+    currentSessionUser &&
+      (currentSessionUser.role === 'admin' || currentSessionUser.username.toLowerCase() === 'admin')
+  );
+  if (!isAdmin) {
+    return { ok: false, error: 'Unauthorized: Only an administrator can modify user permissions.' };
+  }
+  await sqliteService.updateUserPermissions(targetUsername, perms);
   return { ok: true };
 }
