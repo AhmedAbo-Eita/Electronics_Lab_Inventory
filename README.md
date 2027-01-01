@@ -1,6 +1,6 @@
 # Electronics Lab Inventory v2.2.0 (Desktop + React Native Mobile)
 
-A unified, offline-first electronics laboratory inventory and BOM readiness system featuring a **Windows Desktop Application (Electron)** and a **Mobile Companion App (React Native / Expo)** sharing the same GPT-6 Astra design language, animations, database schema, and remote MySQL synchronization.
+A unified, offline-first electronics laboratory inventory and BOM readiness system featuring a **Windows Desktop Application (Electron)** and a **Mobile Companion App (React Native / Expo)** database schema, and remote MySQL synchronization.
 
 ---
 
